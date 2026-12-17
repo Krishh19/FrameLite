@@ -5,7 +5,7 @@ Lightweight, high-frame-rate Android screen recorder engineered around a **Zero-
 ![Platform](https://img.shields.io/badge/Platform-Android%2010%E2%80%9316%20(API%2029%E2%80%9336)-3DDC84?style=flat-square&logo=android&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.2%20%7C%20AGP%209.0.1-7F52FF?style=flat-square&logo=kotlin&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
-![Release](https://img.shields.io/badge/Release-v1.0.0-brightgreen?style=flat-square)
+![Release](https://img.shields.io/badge/Release-v1.0.1-brightgreen?style=flat-square)
 
 ---
 
@@ -26,7 +26,7 @@ Lightweight, high-frame-rate Android screen recorder engineered around a **Zero-
   - Displays live recording timer or countdown, status dot (red recording, amber paused/countdown), Pause/Resume, optional live `MIC` mute toggle, and Stop/Cancel.
   - Includes **drag edge-snap** (`ValueAnimator`), **3-second idle auto-dim** (`alpha = 0.45f`), and **tap-to-minimize** on the status dot.
 - **Quick Settings Tile & Capture Workflow Controls**
-  - `FrameLiteTileService` provides an active Android Quick Settings tile for one-tap start or stop directly from the shade.
+  - `FrameLiteTileService` provides an active Android Quick Settings tile that launches the transparent, no-UI `QuickStartActivity` trampoline (`Theme.FrameLite.Transparent`, `singleInstance`, `excludeFromRecents`) so tapping the tile prompts `MediaProjection` consent directly over your game without flashing `MainActivity` or showing window transitions.
   - Pre-capture **Countdown** (`Off`, `3s`, `5s`, `10s`) cleanly aborts without leaving empty MP4 files if cancelled.
   - **Orientation Lock** (`Auto`, `Portrait`, `Landscape`) swaps capture dimensions prior to preset scaling and alignment.
   - **Pause & Resume** detaches `VirtualDisplay.setSurface(null)` while paused, triggers `requestSyncFrame()` for an immediate IDR keyframe on resume, and keeps A/V aligned via a shared pause-compensated `MonotonicPtsClock`.
@@ -72,7 +72,7 @@ flowchart LR
 | **Zero Hot-Loop Allocations** | `VideoEncoderEngine.drainLoop()`, `ZeroAllocAudioMixer`, and `MuxerSyncController` (post-start) allocate zero heap arrays/lists/wrappers per frame or chunk. |
 | **Native View Overlay** | `FloatingControlOverlay` uses lightweight programmatic native Android `View`s only — never Compose, WebView, or Lottie. |
 | **Single-Use `MediaProjection`** | Consent `Intent` tokens are never cached or reused across sessions; `MediaProjection.Callback` is always registered before `createVirtualDisplay()`. |
-| **Lean Activity Lifecycle** | `MainActivity` calls `finish()` immediately after launching `ScreenRecordService` so Android can reclaim UI memory while recording runs. |
+| **Lean Activity Lifecycle** | `MainActivity` calls `finish()` immediately after launching `ScreenRecordService`, and `QuickStartActivity` runs as an invisible `Theme.FrameLite.Transparent` tile trampoline with suppressed transitions so Android keeps UI memory reclaimed during recording. |
 | **Typed Foreground Service & Scoped Storage** | Declares `mediaProjection\|microphone` in `AndroidManifest.xml`, matches runtime `ServiceCompat.startForeground()` flags to granted permissions, and streams to a `MediaStore` `ParcelFileDescriptor`. |
 
 ---
@@ -93,7 +93,7 @@ flowchart LR
 1. Open **FrameLite** once to choose your preset (e.g., `1080p 60 FPS` or device-supported `90/120 FPS`), codec (`H.264 AVC` or `H.265 HEVC`), orientation lock, audio mode, gain levels, and optional countdown (`3s`/`5s`/`10s`). Settings are saved automatically.
 2. Grant **Floating Bubble Permission** if you want on-screen pause, live mic mute, and stop controls over games.
 3. Add the **FrameLite** tile to your Android Quick Settings panel.
-4. Launch your game, swipe down Quick Settings, and tap **FrameLite** to trigger a quick-start capture prompt (`EXTRA_QUICK_START`). Once you accept screen capture, `MainActivity` finishes immediately so the game keeps maximum RAM.
+4. Launch your game, swipe down Quick Settings, and tap **FrameLite** to open the invisible `QuickStartActivity` consent trampoline directly over the game without leaving it or flashing `MainActivity`. Once you accept screen capture, `QuickStartActivity` exits immediately without animation so the game keeps maximum RAM.
 5. During capture:
    - Tap the **status dot** on the floating pill to minimize/expand controls; drag anywhere to edge-snap. The pill automatically dims after 3 seconds of inactivity.
    - Tap **`MIC`** on the pill (or **Mute Mic** in the notification) to mute/unmute your microphone mid-game without interrupting system audio.
@@ -144,9 +144,11 @@ FrameLite/
 │       │   │   │   ├── FrameLiteTileService.kt     # Android Quick Settings TileService
 │       │   │   │   └── ScreenRecordService.kt      # Typed FGS lifecycle, VirtualDisplay, screen-off & <150MB guard
 │       │   │   └── ui/
+│       │   │       ├── CaptureLaunchHelper.kt      # Shared display metrics, FPS probe, config & permission checks
 │       │   │       ├── LosslessVideoTrimmer.kt     # Keyframe-aligned MediaExtractor + MediaMuxer trimmer
 │       │   │       ├── MainActivity.kt             # ViewBinding config UI, recordings list & trim dialog
 │       │   │       ├── MediaStoreRecordingsLoader.kt
+│       │   │       ├── QuickStartActivity.kt       # Transparent no-UI Quick Settings tile consent trampoline
 │       │   │       └── RecorderPreferences.kt      # SharedPreferences persistence (framelite_prefs)
 │       │   └── res/
 │       │       ├── layout/
@@ -231,11 +233,11 @@ The signed APK is output to `app/build/outputs/apk/release/app-release.apk`. Nev
 
 ### Prebuilt Release Download & SHA-256 Verification
 
-Download the signed v1.0.0 APK (`FrameLite-v1.0.0-signed.apk`, `1,831,604` bytes) from the [v1.0.0 GitHub Release](https://github.com/Krishh19/FrameLite/releases/tag/v1.0.0) and verify its integrity against [`release/SHA256SUMS.txt`](release/SHA256SUMS.txt):
+Download the signed v1.0.1 APK (`FrameLite-v1.0.1-signed.apk`, `1,835,584` bytes) from the [v1.0.1 GitHub Release](https://github.com/Krishh19/FrameLite/releases/tag/v1.0.1) and verify its integrity against [`release/SHA256SUMS.txt`](release/SHA256SUMS.txt):
 
 ```text
-ba45f0eda8b4019014dcc408408af9545d63f8b45892da5b025350e88e0c77af  FrameLite-v1.0.0-signed.apk
-63e5413f6baa27981c522b2ccef3a1f4394779b1686b7577d43dd40ff5828915  app-debug.apk
+3e2171bd69cf7c247bcd486d531884b0976a7164b9f5767ab29f7f20872aa6f2  FrameLite-v1.0.1-signed.apk
+3658e4f95cc43709aa65c3f0f7906827b2029a98b29b035accd4599676fe12c2  app-debug.apk
 ```
 
 ```bash
@@ -243,10 +245,10 @@ ba45f0eda8b4019014dcc408408af9545d63f8b45892da5b025350e88e0c77af  FrameLite-v1.0
 sha256sum -c release/SHA256SUMS.txt --ignore-missing
 
 # Windows PowerShell
-Get-FileHash .\FrameLite-v1.0.0-signed.apk -Algorithm SHA256
+Get-FileHash .\FrameLite-v1.0.1-signed.apk -Algorithm SHA256
 
 # Optional APK Signature Scheme v2 certificate verification (Android SDK build-tools)
-apksigner verify --verbose --print-certs FrameLite-v1.0.0-signed.apk
+apksigner verify --verbose --print-certs FrameLite-v1.0.1-signed.apk
 # Expected signer cert SHA-256: 3db68e332338527028ee73db98be888629b0faa71da9c5a077614435b3b29e51
 ```
 

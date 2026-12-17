@@ -11,7 +11,7 @@ import android.service.quicksettings.TileService
 import android.util.Log
 import com.framelite.recorder.R
 import com.framelite.recorder.model.RecordingState
-import com.framelite.recorder.ui.MainActivity
+import com.framelite.recorder.ui.QuickStartActivity
 
 class FrameLiteTileService : TileService() {
 
@@ -60,15 +60,14 @@ class FrameLiteTileService : TileService() {
             }
             is RecordingState.Stopping -> Unit
             is RecordingState.Idle,
-            is RecordingState.Error -> launchMainActivityQuickStart()
+            is RecordingState.Error -> launchQuickStartActivity()
         }
     }
 
     @SuppressLint("StartActivityAndCollapseDeprecated")
-    private fun launchMainActivityQuickStart() {
-        val intent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            putExtra(ScreenRecordService.EXTRA_QUICK_START, true)
+    private fun launchQuickStartActivity() {
+        val intent = Intent(this, QuickStartActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val pendingIntent = PendingIntent.getActivity(

@@ -1,0 +1,233 @@
+package com.framelite.recorder.ui
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.pm.PackageManager
+import android.hardware.display.DisplayManager
+import android.os.Build
+import android.util.DisplayMetrics
+import android.view.Display
+import androidx.core.content.ContextCompat
+import com.framelite.recorder.engine.VideoEncoderEngine
+import com.framelite.recorder.model.CaptureOrientation
+import com.framelite.recorder.model.QualityPreset
+import com.framelite.recorder.model.RecordingConfig
+
+data class ScreenMetrics(
+    val width: Int,
+    val height: Int,
+    val densityDpi: Int
+)
+
+/**
+ * Shared display metrics, preset capability probing, config construction, and
+ * runtime permission checks used by both [MainActivity] and [QuickStartActivity].
+ */
+object CaptureLaunchHelper {
+
+    private const val REFRESH_RATE_TOLERANCE_HZ = 0.5f
+
+    fun getScreenMetrics(activity: Activity): ScreenMetrics {
+        val fallbackMetrics = activity.resources.displayMetrics
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = activity.windowManager.currentWindowMetrics.bounds
+            val width = bounds.width().takeIf { it > 0 } ?: fallbackMetrics.widthPixels
+            val height = bounds.height().takeIf { it > 0 } ?: fallbackMetrics.heightPixels
+            ScreenMetrics(
+                width = width,
+                height = height,
+                densityDpi = fallbackMetrics.densityDpi
+            )
+        } else {
+            val realMetrics = DisplayMetrics()
+            readLegacyDisplayMetrics(activity, realMetrics)
+            ScreenMetrics(
+                width = if (realMetrics.widthPixels > 0) realMetrics.widthPixels else fallbackMetrics.widthPixels,
+                height = if (realMetrics.heightPixels > 0) realMetrics.heightPixels else fallbackMetrics.heightPixels,
+                densityDpi = if (realMetrics.densityDpi > 0) realMetrics.densityDpi else fallbackMetrics.densityDpi
+            )
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readLegacyDisplayMetrics(activity: Activity, outMetrics: DisplayMetrics) {
+        val displayManager = activity.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val display = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)
+            ?: activity.windowManager.defaultDisplay
+        display?.getRealMetrics(outMetrics)
+    }
+
+    fun getMaxDisplayRefreshRateHz(activity: Activity): Float {
+        val activeDisplay = getCurrentDisplay(activity) ?: return 60f
+        val modeMaxHz = activeDisplay.supportedModes?.maxOfOrNull { it.refreshRate } ?: 0f
+        return maxOf(modeMaxHz, activeDisplay.refreshRate, 60f)
+    }
+
+    private fun getCurrentDisplay(activity: Activity): Display? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            activity.display?.let { return it }
+        }
+        val displayManager = activity.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        return displayManager?.getDisplay(Display.DEFAULT_DISPLAY) ?: readLegacyDefaultDisplay(activity)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readLegacyDefaultDisplay(activity: Activity): Display? =
+        activity.windowManager.defaultDisplay
+
+    fun isHighRefreshPresetSupported(
+        preset: QualityPreset,
+        metrics: ScreenMetrics,
+        useHevc: Boolean,
+        orientation: CaptureOrientation,
+        maxDisplayHz: Float
+    ): Boolean {
+        if (preset.fps <= 60) return true
+        if (maxDisplayHz + REFRESH_RATE_TOLERANCE_HZ < preset.fps.toFloat()) {
+            return false
+        }
+        val probeConfig = RecordingConfig.createForPreset(
+            screenWidth = metrics.width,
+            screenHeight = metrics.height,
+            densityDpi = metrics.densityDpi,
+            preset = preset,
+            useHevc = useHevc,
+            orientation = orientation
+        )
+        return VideoEncoderEngine.isFrameRateSupported(
+            width = probeConfig.alignedWidth,
+            height = probeConfig.alignedHeight,
+            fps = preset.fps,
+            useHevc = useHevc
+        )
+    }
+
+    fun resolveSupportedPreset(
+        requestedPreset: QualityPreset,
+        is90FpsSupported: Boolean,
+        is120FpsSupported: Boolean
+    ): QualityPreset = when (requestedPreset) {
+        QualityPreset.P1080_120 -> when {
+            is120FpsSupported -> QualityPreset.P1080_120
+            is90FpsSupported -> QualityPreset.P1080_90
+            else -> QualityPreset.P1080_60
+        }
+        QualityPreset.P1080_90 -> if (is90FpsSupported) {
+            QualityPreset.P1080_90
+        } else {
+            QualityPreset.P1080_60
+        }
+        QualityPreset.P720_60,
+        QualityPreset.P720_30,
+        QualityPreset.P1080_60 -> requestedPreset
+    }
+
+    fun resolveSupportedPreset(
+        requestedPreset: QualityPreset,
+        metrics: ScreenMetrics,
+        useHevc: Boolean,
+        orientation: CaptureOrientation,
+        maxDisplayHz: Float
+    ): QualityPreset = when (requestedPreset) {
+        QualityPreset.P1080_120 -> {
+            val supports120 = isHighRefreshPresetSupported(
+                preset = QualityPreset.P1080_120,
+                metrics = metrics,
+                useHevc = useHevc,
+                orientation = orientation,
+                maxDisplayHz = maxDisplayHz
+            )
+            if (supports120) {
+                QualityPreset.P1080_120
+            } else {
+                val supports90 = isHighRefreshPresetSupported(
+                    preset = QualityPreset.P1080_90,
+                    metrics = metrics,
+                    useHevc = useHevc,
+                    orientation = orientation,
+                    maxDisplayHz = maxDisplayHz
+                )
+                resolveSupportedPreset(
+                    requestedPreset = QualityPreset.P1080_120,
+                    is90FpsSupported = supports90,
+                    is120FpsSupported = false
+                )
+            }
+        }
+        QualityPreset.P1080_90 -> {
+            val supports90 = isHighRefreshPresetSupported(
+                preset = QualityPreset.P1080_90,
+                metrics = metrics,
+                useHevc = useHevc,
+                orientation = orientation,
+                maxDisplayHz = maxDisplayHz
+            )
+            resolveSupportedPreset(
+                requestedPreset = QualityPreset.P1080_90,
+                is90FpsSupported = supports90,
+                is120FpsSupported = false
+            )
+        }
+        QualityPreset.P720_60,
+        QualityPreset.P720_30,
+        QualityPreset.P1080_60 -> requestedPreset
+    }
+
+    fun buildConfigFromSettings(
+        activity: Activity,
+        settings: RecorderSettings
+    ): RecordingConfig {
+        val metrics = getScreenMetrics(activity)
+        val preset = if (
+            settings.qualityPreset == QualityPreset.P1080_120 ||
+            settings.qualityPreset == QualityPreset.P1080_90
+        ) {
+            resolveSupportedPreset(
+                requestedPreset = settings.qualityPreset,
+                metrics = metrics,
+                useHevc = settings.useHevc,
+                orientation = settings.orientation,
+                maxDisplayHz = getMaxDisplayRefreshRateHz(activity)
+            )
+        } else {
+            settings.qualityPreset
+        }
+        val resolvedBitrateBps = settings.bitrateOption.resolveBitrateBps(preset)
+        return RecordingConfig.createForPreset(
+            screenWidth = metrics.width,
+            screenHeight = metrics.height,
+            densityDpi = metrics.densityDpi,
+            preset = preset,
+            useHevc = settings.useHevc,
+            audioMode = settings.audioMode,
+            showFloatingControls = settings.showFloatingControls,
+            videoBitrateBps = resolvedBitrateBps,
+            countdownSeconds = settings.countdownSeconds,
+            orientation = settings.orientation,
+            micGainQ8 = RecordingConfig.gainPercentToQ8(settings.micGainPercent),
+            internalAudioGainQ8 = RecordingConfig.gainPercentToQ8(settings.internalGainPercent)
+        )
+    }
+
+    fun collectMissingPermissions(
+        context: Context,
+        config: RecordingConfig
+    ): List<String> {
+        val neededPermissions = mutableListOf<String>()
+        // AudioPlaybackCapture (INTERNAL_ONLY), MIC_ONLY, and INTERNAL_AND_MIC all require RECORD_AUDIO.
+        if (config.hasAudio &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            neededPermissions.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            neededPermissions.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        return neededPermissions
+    }
+}

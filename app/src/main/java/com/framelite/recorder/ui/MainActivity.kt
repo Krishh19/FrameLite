@@ -9,15 +9,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
-import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.provider.Settings
-import android.util.DisplayMetrics
-import android.view.Display
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -39,7 +36,6 @@ import com.framelite.recorder.R
 import com.framelite.recorder.databinding.ActivityMainBinding
 import com.framelite.recorder.databinding.DialogTrimRecordingBinding
 import com.framelite.recorder.databinding.ItemRecordingBinding
-import com.framelite.recorder.engine.VideoEncoderEngine
 import com.framelite.recorder.model.AudioCaptureMode
 import com.framelite.recorder.model.CaptureOrientation
 import com.framelite.recorder.model.QualityPreset
@@ -65,7 +61,6 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_RETRY_DELETE_AFTER_SENDER = "key_retry_delete_after_sender"
 
         private const val MIN_TRIM_SOURCE_DURATION_MS = 2_000L
-        private const val REFRESH_RATE_TOLERANCE_HZ = 0.5f
 
         private const val COLOR_STATUS_MUTED = 0xFF9AA4B2.toInt()
         private const val COLOR_STATUS_GREEN = 0xFF4ADE80.toInt()
@@ -75,12 +70,6 @@ class MainActivity : AppCompatActivity() {
         private const val COLOR_BTN_STOP = 0xFF334155.toInt()
         private const val COLOR_OVERLAY_BTN_TEXT = 0xFFCBD5E1.toInt()
     }
-
-    private data class ScreenMetrics(
-        val width: Int,
-        val height: Int,
-        val densityDpi: Int
-    )
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var recorderPreferences: RecorderPreferences
@@ -436,29 +425,15 @@ class MainActivity : AppCompatActivity() {
 
             refreshHighRefreshRatePresetSupport()
 
-            val targetPresetId = when (saved.qualityPreset) {
-                QualityPreset.P1080_120 -> when {
-                    is120FpsSupported -> R.id.radioPreset1080p120
-                    is90FpsSupported -> {
-                        presetNeedsFallbackPersist = true
-                        R.id.radioPreset1080p90
-                    }
-                    else -> {
-                        presetNeedsFallbackPersist = true
-                        R.id.radioPreset1080p60
-                    }
-                }
-                QualityPreset.P1080_90 -> if (is90FpsSupported) {
-                    R.id.radioPreset1080p90
-                } else {
-                    presetNeedsFallbackPersist = true
-                    R.id.radioPreset1080p60
-                }
-                QualityPreset.P720_60 -> R.id.radioPreset720p60
-                QualityPreset.P720_30 -> R.id.radioPreset720p30
-                QualityPreset.P1080_60 -> R.id.radioPreset1080p60
+            val resolvedPreset = CaptureLaunchHelper.resolveSupportedPreset(
+                requestedPreset = saved.qualityPreset,
+                is90FpsSupported = is90FpsSupported,
+                is120FpsSupported = is120FpsSupported
+            )
+            if (resolvedPreset != saved.qualityPreset) {
+                presetNeedsFallbackPersist = true
             }
-            binding.qualityPresetGroup.check(targetPresetId)
+            binding.qualityPresetGroup.check(presetRadioId(resolvedPreset))
             refreshAudioGainControlsEnabled(isConfigEditableState(ScreenRecordService.state.value))
         } finally {
             isRestoringPreferences = false
@@ -469,21 +444,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun currentSettings(): RecorderSettings = RecorderSettings(
+        qualityPreset = selectedQualityPreset(),
+        bitrateOption = selectedBitrateOption(),
+        useHevc = selectedUseHevc(),
+        orientation = selectedOrientation(),
+        audioMode = selectedAudioMode(),
+        micGainPercent = binding.seekMicGain.progress,
+        internalGainPercent = binding.seekInternalGain.progress,
+        countdownSeconds = selectedCountdownSeconds(),
+        showFloatingControls = binding.switchFloatingControls.isChecked
+    )
+
     private fun persistPreferences() {
         if (isRestoringPreferences) return
-        recorderPreferences.save(
-            RecorderSettings(
-                qualityPreset = selectedQualityPreset(),
-                bitrateOption = selectedBitrateOption(),
-                useHevc = selectedUseHevc(),
-                orientation = selectedOrientation(),
-                audioMode = selectedAudioMode(),
-                micGainPercent = binding.seekMicGain.progress,
-                internalGainPercent = binding.seekInternalGain.progress,
-                countdownSeconds = selectedCountdownSeconds(),
-                showFloatingControls = binding.switchFloatingControls.isChecked
-            )
-        )
+        recorderPreferences.save(currentSettings())
     }
 
     private fun handleQuickStartIntent(launchIntent: Intent?) {
@@ -496,19 +471,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshHighRefreshRatePresetSupport() {
-        val metrics = getScreenMetrics()
-        val maxDisplayHz = getMaxDisplayRefreshRateHz()
+        val metrics = CaptureLaunchHelper.getScreenMetrics(this)
+        val maxDisplayHz = CaptureLaunchHelper.getMaxDisplayRefreshRateHz(this)
         val useHevc = selectedUseHevc()
         val orientation = selectedOrientation()
 
-        is90FpsSupported = isHighRefreshPresetSupported(
+        is90FpsSupported = CaptureLaunchHelper.isHighRefreshPresetSupported(
             preset = QualityPreset.P1080_90,
             metrics = metrics,
             useHevc = useHevc,
             orientation = orientation,
             maxDisplayHz = maxDisplayHz
         )
-        is120FpsSupported = isHighRefreshPresetSupported(
+        is120FpsSupported = CaptureLaunchHelper.isHighRefreshPresetSupported(
             preset = QualityPreset.P1080_120,
             metrics = metrics,
             useHevc = useHevc,
@@ -530,59 +505,13 @@ class MainActivity : AppCompatActivity() {
             getString(R.string.preset_unsupported_format, label120)
         }
 
-        if (binding.radioPreset1080p120.isChecked && !is120FpsSupported) {
-            binding.qualityPresetGroup.check(
-                if (is90FpsSupported) R.id.radioPreset1080p90 else R.id.radioPreset1080p60
-            )
-        } else if (binding.radioPreset1080p90.isChecked && !is90FpsSupported) {
-            binding.qualityPresetGroup.check(R.id.radioPreset1080p60)
+        val resolvedPresetId = presetRadioId(selectedQualityPreset())
+        if (binding.qualityPresetGroup.checkedRadioButtonId != resolvedPresetId) {
+            binding.qualityPresetGroup.check(resolvedPresetId)
         }
 
         applyPresetControlsEnabled(isConfigEditableState(ScreenRecordService.state.value))
     }
-
-    private fun isHighRefreshPresetSupported(
-        preset: QualityPreset,
-        metrics: ScreenMetrics,
-        useHevc: Boolean,
-        orientation: CaptureOrientation,
-        maxDisplayHz: Float
-    ): Boolean {
-        if (maxDisplayHz + REFRESH_RATE_TOLERANCE_HZ < preset.fps.toFloat()) {
-            return false
-        }
-        val probeConfig = RecordingConfig.createForPreset(
-            screenWidth = metrics.width,
-            screenHeight = metrics.height,
-            densityDpi = metrics.densityDpi,
-            preset = preset,
-            useHevc = useHevc,
-            orientation = orientation
-        )
-        return VideoEncoderEngine.isFrameRateSupported(
-            width = probeConfig.alignedWidth,
-            height = probeConfig.alignedHeight,
-            fps = preset.fps,
-            useHevc = useHevc
-        )
-    }
-
-    private fun getMaxDisplayRefreshRateHz(): Float {
-        val activeDisplay = getCurrentDisplay() ?: return 60f
-        val modeMaxHz = activeDisplay.supportedModes?.maxOfOrNull { it.refreshRate } ?: 0f
-        return maxOf(modeMaxHz, activeDisplay.refreshRate, 60f)
-    }
-
-    private fun getCurrentDisplay(): Display? {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            display?.let { return it }
-        }
-        val displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-        return displayManager?.getDisplay(Display.DEFAULT_DISPLAY) ?: readLegacyDefaultDisplay()
-    }
-
-    @Suppress("DEPRECATION")
-    private fun readLegacyDefaultDisplay(): Display? = windowManager.defaultDisplay
 
     private fun refreshIdleStatusIfNeeded() {
         if (ScreenRecordService.state.value is RecordingState.Idle) {
@@ -597,19 +526,7 @@ class MainActivity : AppCompatActivity() {
         val config = buildSelectedConfig()
         pendingConfig = config
 
-        val neededPermissions = mutableListOf<String>()
-        if (config.hasAudio &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            neededPermissions.add(Manifest.permission.RECORD_AUDIO)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            neededPermissions.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
+        val neededPermissions = CaptureLaunchHelper.collectMissingPermissions(this, config)
 
         isConsentFlowActive = true
         if (neededPermissions.isNotEmpty()) {
@@ -639,38 +556,31 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun buildSelectedConfig(): RecordingConfig {
-        val metrics = getScreenMetrics()
-        val preset = selectedQualityPreset()
-        val resolvedBitrateBps = selectedBitrateOption().resolveBitrateBps(preset)
-        return RecordingConfig.createForPreset(
-            screenWidth = metrics.width,
-            screenHeight = metrics.height,
-            densityDpi = metrics.densityDpi,
-            preset = preset,
-            useHevc = selectedUseHevc(),
-            audioMode = selectedAudioMode(),
-            showFloatingControls = binding.switchFloatingControls.isChecked,
-            videoBitrateBps = resolvedBitrateBps,
-            countdownSeconds = selectedCountdownSeconds(),
-            orientation = selectedOrientation(),
-            micGainQ8 = RecordingConfig.gainPercentToQ8(binding.seekMicGain.progress),
-            internalAudioGainQ8 = RecordingConfig.gainPercentToQ8(binding.seekInternalGain.progress)
-        )
+    private fun buildSelectedConfig(): RecordingConfig =
+        CaptureLaunchHelper.buildConfigFromSettings(this, currentSettings())
+
+    private fun presetRadioId(preset: QualityPreset): Int = when (preset) {
+        QualityPreset.P1080_120 -> R.id.radioPreset1080p120
+        QualityPreset.P1080_90 -> R.id.radioPreset1080p90
+        QualityPreset.P720_60 -> R.id.radioPreset720p60
+        QualityPreset.P720_30 -> R.id.radioPreset720p30
+        QualityPreset.P1080_60 -> R.id.radioPreset1080p60
     }
 
-    private fun selectedQualityPreset(): QualityPreset =
-        when (binding.qualityPresetGroup.checkedRadioButtonId) {
-            R.id.radioPreset1080p90 -> if (is90FpsSupported) QualityPreset.P1080_90 else QualityPreset.P1080_60
-            R.id.radioPreset1080p120 -> when {
-                is120FpsSupported -> QualityPreset.P1080_120
-                is90FpsSupported -> QualityPreset.P1080_90
-                else -> QualityPreset.P1080_60
-            }
+    private fun selectedQualityPreset(): QualityPreset {
+        val requested = when (binding.qualityPresetGroup.checkedRadioButtonId) {
+            R.id.radioPreset1080p90 -> QualityPreset.P1080_90
+            R.id.radioPreset1080p120 -> QualityPreset.P1080_120
             R.id.radioPreset720p60 -> QualityPreset.P720_60
             R.id.radioPreset720p30 -> QualityPreset.P720_30
             else -> QualityPreset.P1080_60
         }
+        return CaptureLaunchHelper.resolveSupportedPreset(
+            requestedPreset = requested,
+            is90FpsSupported = is90FpsSupported,
+            is120FpsSupported = is120FpsSupported
+        )
+    }
 
     private fun selectedBitrateOption(): VideoBitrateOption =
         when (binding.bitrateChipGroup.checkedChipId) {
@@ -708,33 +618,6 @@ class MainActivity : AppCompatActivity() {
             R.id.radioMicOnly -> AudioCaptureMode.MIC_ONLY
             else -> AudioCaptureMode.NONE
         }
-
-    private fun getScreenMetrics(): ScreenMetrics {
-        val fallbackMetrics = resources.displayMetrics
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = windowManager.currentWindowMetrics.bounds
-            ScreenMetrics(
-                width = bounds.width(),
-                height = bounds.height(),
-                densityDpi = fallbackMetrics.densityDpi
-            )
-        } else {
-            val realMetrics = DisplayMetrics()
-            readLegacyDisplayMetrics(realMetrics)
-            ScreenMetrics(
-                width = if (realMetrics.widthPixels > 0) realMetrics.widthPixels else fallbackMetrics.widthPixels,
-                height = if (realMetrics.heightPixels > 0) realMetrics.heightPixels else fallbackMetrics.heightPixels,
-                densityDpi = if (realMetrics.densityDpi > 0) realMetrics.densityDpi else fallbackMetrics.densityDpi
-            )
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun readLegacyDisplayMetrics(outMetrics: DisplayMetrics) {
-        val displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-        val display = displayManager?.getDisplay(Display.DEFAULT_DISPLAY) ?: windowManager.defaultDisplay
-        display?.getRealMetrics(outMetrics)
-    }
 
     private fun refreshOverlayUi() {
         val canDrawOverlays = Settings.canDrawOverlays(this)
