@@ -205,6 +205,16 @@ class RecordingConfigTest {
         assertEquals(60, QualityPreset.P1080_60.fps)
         assertEquals(12_000_000, QualityPreset.P1080_60.videoBitrateBps)
 
+        assertEquals("1080p 90 FPS", QualityPreset.P1080_90.label)
+        assertEquals(1080, QualityPreset.P1080_90.shortEdgeTarget)
+        assertEquals(90, QualityPreset.P1080_90.fps)
+        assertEquals(16_000_000, QualityPreset.P1080_90.videoBitrateBps)
+
+        assertEquals("1080p 120 FPS", QualityPreset.P1080_120.label)
+        assertEquals(1080, QualityPreset.P1080_120.shortEdgeTarget)
+        assertEquals(120, QualityPreset.P1080_120.fps)
+        assertEquals(20_000_000, QualityPreset.P1080_120.videoBitrateBps)
+
         assertEquals("720p 60 FPS", QualityPreset.P720_60.label)
         assertEquals(720, QualityPreset.P720_60.shortEdgeTarget)
         assertEquals(60, QualityPreset.P720_60.fps)
@@ -217,22 +227,183 @@ class RecordingConfigTest {
     }
 
     @Test
+    fun `createForPreset supports P1080_90 and P1080_120 with expected fps bitrates and alignment`() {
+        val p90 = RecordingConfig.createForPreset(
+            screenWidth = 1080,
+            screenHeight = 2400,
+            densityDpi = 420,
+            preset = QualityPreset.P1080_90
+        )
+        assertEquals(90, p90.fps)
+        assertEquals(16_000_000, p90.videoBitrateBps)
+        assertEquals(1072, p90.alignedWidth)
+        assertEquals(2400, p90.alignedHeight)
+
+        val p120 = RecordingConfig.createForPreset(
+            screenWidth = 1440,
+            screenHeight = 3120,
+            densityDpi = 560,
+            preset = QualityPreset.P1080_120
+        )
+        assertEquals(120, p120.fps)
+        assertEquals(20_000_000, p120.videoBitrateBps)
+        assertEquals(1080, p120.rawWidth)
+        assertEquals(2340, p120.rawHeight)
+        assertEquals(1072, p120.alignedWidth)
+        assertEquals(2336, p120.alignedHeight)
+        assertEquals(0, p120.alignedWidth % 16)
+        assertEquals(0, p120.alignedHeight % 16)
+    }
+
+    @Test
+    fun `captureOrientation swaps dimensions for PORTRAIT and LANDSCAPE and preserves AUTO`() {
+        val autoPortrait = RecordingConfig.createForPreset(
+            screenWidth = 1080,
+            screenHeight = 2400,
+            densityDpi = 420,
+            preset = QualityPreset.P1080_60,
+            orientation = CaptureOrientation.AUTO
+        )
+        assertEquals(1080, autoPortrait.rawWidth)
+        assertEquals(2400, autoPortrait.rawHeight)
+        assertEquals(1072, autoPortrait.alignedWidth)
+        assertEquals(2400, autoPortrait.alignedHeight)
+
+        val autoLandscape = RecordingConfig.createForPreset(
+            screenWidth = 2400,
+            screenHeight = 1080,
+            densityDpi = 420,
+            preset = QualityPreset.P1080_60,
+            orientation = CaptureOrientation.AUTO
+        )
+        assertEquals(2400, autoLandscape.rawWidth)
+        assertEquals(1080, autoLandscape.rawHeight)
+        assertEquals(2400, autoLandscape.alignedWidth)
+        assertEquals(1072, autoLandscape.alignedHeight)
+
+        // Landscape screen locked to PORTRAIT swaps before scaling and aligns 16px
+        val forcedPortrait = RecordingConfig.createForPreset(
+            screenWidth = 2340,
+            screenHeight = 1080,
+            densityDpi = 420,
+            preset = QualityPreset.P720_60,
+            orientation = CaptureOrientation.PORTRAIT
+        )
+        assertEquals(CaptureOrientation.PORTRAIT, forcedPortrait.orientation)
+        assertEquals(720, forcedPortrait.rawWidth)
+        assertEquals(1560, forcedPortrait.rawHeight)
+        assertEquals(720, forcedPortrait.alignedWidth)
+        assertEquals(1552, forcedPortrait.alignedHeight)
+
+        // Already portrait stays portrait
+        val alreadyPortrait = RecordingConfig.createForPreset(
+            screenWidth = 1080,
+            screenHeight = 2400,
+            densityDpi = 420,
+            preset = QualityPreset.P1080_90,
+            orientation = CaptureOrientation.PORTRAIT
+        )
+        assertEquals(1080, alreadyPortrait.rawWidth)
+        assertEquals(2400, alreadyPortrait.rawHeight)
+        assertEquals(1072, alreadyPortrait.alignedWidth)
+        assertEquals(2400, alreadyPortrait.alignedHeight)
+
+        // Portrait screen locked to LANDSCAPE swaps before scaling and aligns 16px
+        val forcedLandscape = RecordingConfig.createForPreset(
+            screenWidth = 1080,
+            screenHeight = 2340,
+            densityDpi = 420,
+            preset = QualityPreset.P1080_120,
+            orientation = CaptureOrientation.LANDSCAPE
+        )
+        assertEquals(CaptureOrientation.LANDSCAPE, forcedLandscape.orientation)
+        assertEquals(2340, forcedLandscape.rawWidth)
+        assertEquals(1080, forcedLandscape.rawHeight)
+        assertEquals(2336, forcedLandscape.alignedWidth)
+        assertEquals(1072, forcedLandscape.alignedHeight)
+
+        // Already landscape stays landscape
+        val alreadyLandscape = RecordingConfig.createForPreset(
+            screenWidth = 2400,
+            screenHeight = 1080,
+            densityDpi = 420,
+            preset = QualityPreset.P720_60,
+            orientation = CaptureOrientation.LANDSCAPE
+        )
+        assertEquals(1600, alreadyLandscape.rawWidth)
+        assertEquals(720, alreadyLandscape.rawHeight)
+        assertEquals(1600, alreadyLandscape.alignedWidth)
+        assertEquals(720, alreadyLandscape.alignedHeight)
+    }
+
+    @Test
+    fun `gainPercentToQ8 scales 0 to 150 percent cleanly and clamps out of range inputs`() {
+        assertEquals(204, RecordingConfig.DEFAULT_GAIN_Q8)
+        assertEquals(384, RecordingConfig.MAX_GAIN_Q8)
+
+        assertEquals(0, RecordingConfig.gainPercentToQ8(-25))
+        assertEquals(0, RecordingConfig.gainPercentToQ8(0))
+        assertEquals(102, RecordingConfig.gainPercentToQ8(50))
+        assertEquals(204, RecordingConfig.gainPercentToQ8(100))
+        assertEquals(255, RecordingConfig.gainPercentToQ8(125))
+        assertEquals(306, RecordingConfig.gainPercentToQ8(150))
+        assertEquals(306, RecordingConfig.gainPercentToQ8(250))
+    }
+
+    @Test
+    fun `micGainQ8 and internalAudioGainQ8 are clamped to 0 through 384 in createForPreset`() {
+        val defaults = RecordingConfig.createForPreset(
+            screenWidth = 1080,
+            screenHeight = 2400,
+            densityDpi = 420,
+            preset = QualityPreset.P1080_60
+        )
+        assertEquals(204, defaults.micGainQ8)
+        assertEquals(204, defaults.internalAudioGainQ8)
+
+        val clampedLowAndHigh = RecordingConfig.createForPreset(
+            screenWidth = 1080,
+            screenHeight = 2400,
+            densityDpi = 420,
+            preset = QualityPreset.P1080_60,
+            micGainQ8 = -50,
+            internalAudioGainQ8 = 999
+        )
+        assertEquals(0, clampedLowAndHigh.micGainQ8)
+        assertEquals(384, clampedLowAndHigh.internalAudioGainQ8)
+
+        val validBounds = RecordingConfig.createForPreset(
+            screenWidth = 1080,
+            screenHeight = 2400,
+            densityDpi = 420,
+            preset = QualityPreset.P1080_60,
+            micGainQ8 = 0,
+            internalAudioGainQ8 = 384
+        )
+        assertEquals(0, validBounds.micGainQ8)
+        assertEquals(384, validBounds.internalAudioGainQ8)
+    }
+
+    @Test
     fun `videoBitrateOption resolves preset or explicit override and createForPreset clamps bounds`() {
         assertEquals(12_000_000, VideoBitrateOption.AUTO.resolveBitrateBps(QualityPreset.P1080_60))
+        assertEquals(16_000_000, VideoBitrateOption.AUTO.resolveBitrateBps(QualityPreset.P1080_90))
+        assertEquals(20_000_000, VideoBitrateOption.AUTO.resolveBitrateBps(QualityPreset.P1080_120))
         assertEquals(8_000_000, VideoBitrateOption.AUTO.resolveBitrateBps(QualityPreset.P720_60))
         assertEquals(5_000_000, VideoBitrateOption.AUTO.resolveBitrateBps(QualityPreset.P720_30))
         assertEquals(16_000_000, VideoBitrateOption.MBPS_16.resolveBitrateBps(QualityPreset.P720_30))
         assertEquals(20_000_000, VideoBitrateOption.MBPS_20.resolveBitrateBps(QualityPreset.P1080_60))
+        assertEquals(24_000_000, VideoBitrateOption.MBPS_24.resolveBitrateBps(QualityPreset.P1080_120))
 
         val explicit = RecordingConfig.createForPreset(
             screenWidth = 1080,
             screenHeight = 2400,
             densityDpi = 420,
             preset = QualityPreset.P720_60,
-            videoBitrateBps = VideoBitrateOption.MBPS_20.resolveBitrateBps(QualityPreset.P720_60),
+            videoBitrateBps = VideoBitrateOption.MBPS_24.resolveBitrateBps(QualityPreset.P720_60),
             countdownSeconds = 5
         )
-        assertEquals(20_000_000, explicit.videoBitrateBps)
+        assertEquals(24_000_000, explicit.videoBitrateBps)
         assertEquals(5, explicit.countdownSeconds)
 
         val clamped = RecordingConfig.createForPreset(
@@ -253,18 +424,23 @@ class RecordingConfigTest {
             screenWidth = 1080,
             screenHeight = 2400,
             densityDpi = 420,
-            preset = QualityPreset.P720_30,
+            preset = QualityPreset.P1080_120,
             useHevc = true,
             audioMode = AudioCaptureMode.MIC_ONLY,
             showFloatingControls = false,
-            videoBitrateBps = 16_000_000,
-            countdownSeconds = 10
+            videoBitrateBps = 24_000_000,
+            countdownSeconds = 10,
+            orientation = CaptureOrientation.LANDSCAPE,
+            micGainQ8 = 306,
+            internalAudioGainQ8 = 102
         )
 
         val bytes = ByteArrayOutputStream().use { baos ->
             ObjectOutputStream(baos).use { oos ->
                 oos.writeObject(original)
-                oos.writeObject(QualityPreset.P720_30)
+                oos.writeObject(QualityPreset.P1080_120)
+                oos.writeObject(CaptureOrientation.LANDSCAPE)
+                oos.writeObject(VideoBitrateOption.MBPS_24)
             }
             baos.toByteArray()
         }
@@ -272,8 +448,12 @@ class RecordingConfigTest {
         ObjectInputStream(ByteArrayInputStream(bytes)).use { ois ->
             val restoredConfig = ois.readObject() as RecordingConfig
             val restoredPreset = ois.readObject() as QualityPreset
+            val restoredOrientation = ois.readObject() as CaptureOrientation
+            val restoredBitrate = ois.readObject() as VideoBitrateOption
             assertEquals(original, restoredConfig)
-            assertEquals(QualityPreset.P720_30, restoredPreset)
+            assertEquals(QualityPreset.P1080_120, restoredPreset)
+            assertEquals(CaptureOrientation.LANDSCAPE, restoredOrientation)
+            assertEquals(VideoBitrateOption.MBPS_24, restoredBitrate)
         }
     }
 }

@@ -6,6 +6,7 @@
         <item name="colorPrimary">#38BDF8</item>
         <item name="colorSecondary">#9AA4B2</item>
         <item name="colorSurface">#181B22</item>
+        <item name="colorSurfaceContainerHigh">#181B22</item>
         <item name="colorSecondaryContainer">#1E3A5F</item>
         <item name="colorOnSecondaryContainer">#E0F2FE</item>
         <item name="colorOutline">#334155</item>

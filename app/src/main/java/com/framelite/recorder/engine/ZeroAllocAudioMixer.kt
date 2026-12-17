@@ -87,6 +87,8 @@ class ZeroAllocAudioMixer(
         private const val TAG = "ZeroAllocAudioMixer"
         const val SAMPLES_PER_CHUNK = 1024 // ~21.3 ms at 48 kHz
         const val GAIN_Q8 = 204 // 204 / 256 ≈ 0.80x headroom to prevent sum clipping
+        private const val MAX_GAIN_Q8 = 384
+        private const val UNITY_GAIN_Q8 = 256
         private const val TIMEOUT_US = 5_000L
         private const val EOS_DRAIN_TIMEOUT_NS = 500_000_000L
 
@@ -119,6 +121,12 @@ class ZeroAllocAudioMixer(
     private val isStopping = AtomicBoolean(false)
     private var audioThread: Thread? = null
 
+    private val micGainQ8 = config.micGainQ8.coerceIn(0, MAX_GAIN_Q8)
+    private val internalGainQ8 = config.internalAudioGainQ8.coerceIn(0, MAX_GAIN_Q8)
+
+    @Volatile
+    private var micMuted: Boolean = false
+
     private var micRecord: AudioRecord? = null
     private var internalRecord: AudioRecord? = null
     private var aacEncoder: MediaCodec? = null
@@ -135,6 +143,12 @@ class ZeroAllocAudioMixer(
 
     private val ptsTracker = AudioPtsTracker(config.audioSampleRate)
     private var lastOutputPtsUs = -1L
+
+    fun setMicMuted(muted: Boolean) {
+        micMuted = muted
+    }
+
+    fun isMicMuted(): Boolean = micMuted
 
     @SuppressLint("MissingPermission")
     fun prepareAndStart() {
@@ -366,9 +380,42 @@ class ZeroAllocAudioMixer(
             AudioCaptureMode.MIC_ONLY -> {
                 val mic = micRecord ?: return 0
                 val read = mic.read(mixBuf, 0, SAMPLES_PER_CHUNK)
-                if (read > 0) read else 0
+                if (read <= 0) return 0
+                if (micMuted) {
+                    for (i in 0 until read) {
+                        mixBuf[i] = 0
+                    }
+                    read
+                } else if (micGainQ8 != UNITY_GAIN_Q8) {
+                    mixQ8InPlace(
+                        primary = mixBuf,
+                        primaryCount = read,
+                        secondary = mixBuf,
+                        secondaryCount = 0,
+                        out = mixBuf,
+                        primaryGainQ8 = micGainQ8,
+                        secondaryGainQ8 = 0
+                    )
+                } else {
+                    read
+                }
             }
-            AudioCaptureMode.INTERNAL_ONLY -> captureInternalWithSilentPacing()
+            AudioCaptureMode.INTERNAL_ONLY -> {
+                val read = captureInternalWithSilentPacing()
+                if (read > 0 && internalGainQ8 != UNITY_GAIN_Q8) {
+                    mixQ8InPlace(
+                        primary = mixBuf,
+                        primaryCount = read,
+                        secondary = mixBuf,
+                        secondaryCount = 0,
+                        out = mixBuf,
+                        primaryGainQ8 = internalGainQ8,
+                        secondaryGainQ8 = 0
+                    )
+                } else {
+                    read
+                }
+            }
             AudioCaptureMode.INTERNAL_AND_MIC -> {
                 val mic = micRecord ?: return 0
                 val internal = internalRecord ?: return 0
@@ -388,8 +435,8 @@ class ZeroAllocAudioMixer(
                     secondary = secondaryBuf,
                     secondaryCount = sysRead,
                     out = mixBuf,
-                    primaryGainQ8 = GAIN_Q8,
-                    secondaryGainQ8 = GAIN_Q8
+                    primaryGainQ8 = if (micMuted) 0 else micGainQ8,
+                    secondaryGainQ8 = internalGainQ8
                 )
             }
         }

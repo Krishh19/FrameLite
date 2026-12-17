@@ -20,10 +20,12 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.StatFs
 import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Log
@@ -55,14 +57,21 @@ class ScreenRecordService : Service() {
 
         const val ACTION_START = "com.framelite.recorder.action.START"
         const val ACTION_TOGGLE_PAUSE = "com.framelite.recorder.action.TOGGLE_PAUSE"
+        const val ACTION_TOGGLE_MIC_MUTE = "com.framelite.recorder.action.TOGGLE_MIC_MUTE"
         const val ACTION_STOP = "com.framelite.recorder.action.STOP"
 
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
         const val EXTRA_CONFIG = "extra_config"
+        const val EXTRA_QUICK_START = "extra_quick_start"
+
+        private const val LOW_STORAGE_THRESHOLD_BYTES = 150L * 1024L * 1024L
 
         private val _state = MutableStateFlow<RecordingState>(RecordingState.Idle)
         val state: StateFlow<RecordingState> = _state.asStateFlow()
+
+        private val _isMicMuted = MutableStateFlow(false)
+        val isMicMuted: StateFlow<Boolean> = _isMicMuted.asStateFlow()
 
         fun buildStartIntent(
             context: Context,
@@ -92,6 +101,8 @@ class ScreenRecordService : Service() {
     private var activeSeconds = 0L
     private var remainingCountdownSeconds = 0
     private var pendingConfig: RecordingConfig? = null
+    private var activeConfigUsesMic = false
+    private var activeConfigFps = 60
 
     @Volatile
     private var isPaused = false
@@ -134,6 +145,13 @@ class ScreenRecordService : Service() {
                 activeSeconds++
                 _state.value = RecordingState.Recording(activeSeconds)
                 overlay?.updateState(activeSeconds, isPaused = false)
+                if (activeSeconds % 5L == 0L && isStorageCriticallyLow()) {
+                    Log.w(TAG, "Low device storage (< 150 MB free); auto-finalizing recording")
+                    stopRecordingAndShutdown(
+                        errorMessage = "Stopped: low device storage (< 150 MB free)"
+                    )
+                    return
+                }
             }
             mainHandler.postDelayed(this, 1_000L)
         }
@@ -188,6 +206,7 @@ class ScreenRecordService : Service() {
                 }
             }
             ACTION_TOGGLE_PAUSE -> togglePause()
+            ACTION_TOGGLE_MIC_MUTE -> toggleMicMute()
             ACTION_STOP -> stopRecordingAndShutdown()
         }
         return START_NOT_STICKY
@@ -204,6 +223,9 @@ class ScreenRecordService : Service() {
         activeSeconds = 0L
         remainingCountdownSeconds = 0
         pendingConfig = null
+        activeConfigUsesMic = config.usesMicrophone
+        activeConfigFps = config.fps
+        _isMicMuted.value = false
         _state.value = RecordingState.Idle
 
         try {
@@ -256,12 +278,15 @@ class ScreenRecordService : Service() {
                 pendingConfig = config
                 remainingCountdownSeconds = initialCountdown
                 _state.value = RecordingState.Countdown(initialCountdown)
+                FrameLiteTileService.requestTileUpdate(this)
 
                 if (config.showFloatingControls && Settings.canDrawOverlays(this)) {
                     overlay = FloatingControlOverlay(
                         context = this,
                         onTogglePause = { togglePause() },
-                        onStop = { stopRecordingAndShutdown() }
+                        onStop = { stopRecordingAndShutdown() },
+                        showMicControl = config.usesMicrophone,
+                        onToggleMicMute = { toggleMicMute() }
                     ).also { it.show(initialCountdownSeconds = initialCountdown) }
                 }
 
@@ -280,7 +305,7 @@ class ScreenRecordService : Service() {
         config: RecordingConfig
     ) {
         // 3. Open Scoped Storage MediaStore FileDescriptor for zero-copy disk writes
-        val (uri, pfd) = createPendingVideoFileDescriptor()
+        val (uri, pfd) = createPendingVideoFileDescriptor(config)
         outputUri = uri
         outputPfd = pfd
 
@@ -322,16 +347,20 @@ class ScreenRecordService : Service() {
         activeSeconds = 0L
         isCaptureActive.set(true)
         _state.value = RecordingState.Recording(0L)
+        FrameLiteTileService.requestTileUpdate(this)
 
         if (overlay == null && config.showFloatingControls && Settings.canDrawOverlays(this)) {
             overlay = FloatingControlOverlay(
                 context = this,
                 onTogglePause = { togglePause() },
-                onStop = { stopRecordingAndShutdown() }
+                onStop = { stopRecordingAndShutdown() },
+                showMicControl = config.usesMicrophone,
+                onToggleMicMute = { toggleMicMute() }
             ).also { it.show() }
         } else {
             overlay?.updateState(0L, isPaused = false)
         }
+        overlay?.updateMicMuted(_isMicMuted.value)
 
         postNotificationIfAllowed(buildNotification(isPaused = false))
         mainHandler.postDelayed(timerRunnable, 1_000L)
@@ -350,6 +379,7 @@ class ScreenRecordService : Service() {
                 Log.w(TAG, "Failed to detach VirtualDisplay surface on pause", e)
             }
             _state.value = RecordingState.Paused(activeSeconds)
+            FrameLiteTileService.requestTileUpdate(this)
         } else {
             muxerSync?.setPaused(false)
             try {
@@ -362,10 +392,21 @@ class ScreenRecordService : Service() {
             }
             videoEngine?.requestSyncFrame()
             _state.value = RecordingState.Recording(activeSeconds)
+            FrameLiteTileService.requestTileUpdate(this)
         }
 
         overlay?.updateState(activeSeconds, nextPaused)
         postNotificationIfAllowed(buildNotification(nextPaused))
+    }
+
+    private fun toggleMicMute() {
+        if (!isSessionActive.get() || !isCaptureActive.get() || isShuttingDown.get()) return
+        if (!activeConfigUsesMic) return
+        val nextMuted = !_isMicMuted.value
+        audioMixer?.setMicMuted(nextMuted)
+        _isMicMuted.value = nextMuted
+        overlay?.updateMicMuted(nextMuted)
+        postNotificationIfAllowed(buildNotification(isPaused))
     }
 
     private fun stopRecordingAndShutdown(errorMessage: String? = null) {
@@ -423,15 +464,32 @@ class ScreenRecordService : Service() {
 
         isPaused = false
         activeSeconds = 0L
+        activeConfigUsesMic = false
+        activeConfigFps = 60
+        _isMicMuted.value = false
 
         if (!isError) {
             _state.value = RecordingState.Idle
         }
+        FrameLiteTileService.requestTileUpdate(this)
 
         try {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         } catch (_: Exception) { }
         stopSelf()
+    }
+
+    private fun isStorageCriticallyLow(): Boolean {
+        return try {
+            val storageDir = getExternalFilesDir(Environment.DIRECTORY_MOVIES)
+                ?: getExternalFilesDir(null)
+                ?: filesDir
+            val stat = StatFs(storageDir.absolutePath)
+            stat.availableBytes < LOW_STORAGE_THRESHOLD_BYTES
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to query storage free space via StatFs", e)
+            false
+        }
     }
 
     private fun registerScreenOffReceiver() {
@@ -454,9 +512,9 @@ class ScreenRecordService : Service() {
         }
     }
 
-    private fun createPendingVideoFileDescriptor(): Pair<Uri, ParcelFileDescriptor> {
+    private fun createPendingVideoFileDescriptor(config: RecordingConfig): Pair<Uri, ParcelFileDescriptor> {
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val displayName = "FrameLite_${timestamp}_60fps.mp4"
+        val displayName = "FrameLite_${timestamp}_${config.fps}fps.mp4"
 
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
@@ -558,10 +616,13 @@ class ScreenRecordService : Service() {
             )
             .build()
 
-    private fun buildNotification(isPaused: Boolean): Notification =
-        NotificationCompat.Builder(this, CHANNEL_ID)
+    private fun buildNotification(isPaused: Boolean): Notification {
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle(if (isPaused) "FrameLite — Paused" else "FrameLite — Recording 60 FPS")
+            .setContentTitle(
+                if (isPaused) "FrameLite — Paused"
+                else "FrameLite — Recording ${activeConfigFps} FPS"
+            )
             .setContentText("Tap Stop to save MP4 to Movies/FrameLite")
             .setContentIntent(createOpenMainActivityIntent())
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
@@ -573,12 +634,23 @@ class ScreenRecordService : Service() {
                 if (isPaused) "Resume" else "Pause",
                 createServiceActionIntent(requestCode = 1, action = ACTION_TOGGLE_PAUSE)
             )
-            .addAction(
+
+        if (activeConfigUsesMic) {
+            val isMuted = _isMicMuted.value
+            builder.addAction(
                 0,
-                "Stop",
-                createServiceActionIntent(requestCode = 2, action = ACTION_STOP)
+                if (isMuted) "Unmute Mic" else "Mute Mic",
+                createServiceActionIntent(requestCode = 3, action = ACTION_TOGGLE_MIC_MUTE)
             )
-            .build()
+        }
+
+        builder.addAction(
+            0,
+            "Stop",
+            createServiceActionIntent(requestCode = 2, action = ACTION_STOP)
+        )
+        return builder.build()
+    }
 
     override fun onDestroy() {
         unregisterScreenOffReceiver()

@@ -12,8 +12,11 @@
 
     <string name="quality_section_title">Video Quality (16px Aligned)</string>
     <string name="preset_1080p60">1080p • 60 FPS (12 Mbps)</string>
+    <string name="preset_1080p90">1080p • 90 FPS (16 Mbps)</string>
+    <string name="preset_1080p120">1080p • 120 FPS (20 Mbps)</string>
     <string name="preset_720p60">720p • 60 FPS (8 Mbps)</string>
     <string name="preset_720p30">720p • 30 FPS • Battery Saver (5 Mbps)</string>
+    <string name="preset_unsupported_format">%1$s (Unsupported)</string>
 
     <string name="bitrate_section_title">Video Bitrate</string>
     <string name="bitrate_auto">Auto</string>
@@ -22,13 +25,8 @@
     <string name="bitrate_12_mbps">12 Mbps</string>
     <string name="bitrate_16_mbps">16 Mbps</string>
     <string name="bitrate_20_mbps">20 Mbps</string>
+    <string name="bitrate_24_mbps">24 Mbps</string>
     <string name="bitrate_mbps_format">%1$d Mbps</string>
-
-    <string name="countdown_section_title">Start Countdown</string>
-    <string name="countdown_off">Off</string>
-    <string name="countdown_3s">3s</string>
-    <string name="countdown_5s">5s</string>
-    <string name="countdown_10s">10s</string>
 
     <string name="codec_section_title">Video Codec</string>
     <string name="codec_avc">H.264 AVC (Default • Best Compatibility)</string>
@@ -36,11 +34,25 @@
     <string name="codec_avc_short">H.264 AVC</string>
     <string name="codec_hevc_short">H.265 HEVC</string>
 
+    <string name="orientation_section_title">Orientation Lock</string>
+    <string name="orientation_auto">Auto</string>
+    <string name="orientation_portrait">Portrait</string>
+    <string name="orientation_landscape">Landscape</string>
+
+    <string name="countdown_section_title">Start Countdown</string>
+    <string name="countdown_off">Off</string>
+    <string name="countdown_3s">3s</string>
+    <string name="countdown_5s">5s</string>
+    <string name="countdown_10s">10s</string>
+
     <string name="audio_section_title">Audio Source (Zero-Alloc PCM Mixer)</string>
     <string name="audio_dual">Internal Audio + Microphone (AEC)</string>
     <string name="audio_internal">Internal System Audio Only</string>
     <string name="audio_mic">Microphone Only</string>
     <string name="audio_none">Mute (Video Only)</string>
+    <string name="audio_mic_gain_label">Mic Gain</string>
+    <string name="audio_internal_gain_label">System Audio Gain</string>
+    <string name="audio_gain_percent_format">%1$d%%</string>
 
     <string name="floating_controls_title">Floating Control Bubble</string>
     <string name="overlay_status_granted">Overlay permission granted — bubble will show while recording.</string>
@@ -58,11 +70,19 @@
     <string name="recordings_section_title">Saved Recordings (Movies/FrameLite)</string>
     <string name="recordings_empty">No saved recordings yet in Movies/FrameLite.</string>
     <string name="recordings_action_play">Play</string>
+    <string name="recordings_action_trim">Trim</string>
     <string name="recordings_action_share">Share</string>
     <string name="recordings_action_delete">Delete</string>
     <string name="dialog_delete_title">Delete Recording?</string>
     <string name="dialog_delete_message">Permanently delete %1$s from Movies/FrameLite?</string>
     <string name="dialog_cancel">Cancel</string>
+    <string name="dialog_trim_title">Trim Recording</string>
+    <string name="dialog_trim_start_label">Start</string>
+    <string name="dialog_trim_end_label">End</string>
+    <string name="dialog_trim_range_summary">Selection: %1$s – %2$s (%3$s)</string>
+    <string name="dialog_trim_keyframe_note">Lossless keyframe-aligned copy saved to Movies/FrameLite.</string>
+    <string name="dialog_trim_confirm">Trim</string>
+    <string name="dialog_trim_in_progress">Trimming losslessly…</string>
     <string name="chooser_share_video">Share Recording</string>
 
     <string name="toast_audio_permission_denied">Audio capture permission denied; continuing with video-only (muted) recording.</string>
@@ -76,4 +96,6 @@
     <string name="toast_recording_deleted">Deleted %1$s</string>
     <string name="toast_recording_delete_cancelled">Delete cancelled.</string>
     <string name="toast_recording_delete_failed">Unable to delete recording.</string>
+    <string name="toast_trim_success">Saved %1$s</string>
+    <string name="toast_trim_failed">Trim failed: %1$s</string>
 </resources>

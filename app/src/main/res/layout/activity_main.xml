@@ -60,6 +60,20 @@
                 android:textColor="#FFFFFF" />
 
             <RadioButton
+                android:id="@+id/radioPreset1080p90"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/preset_1080p90"
+                android:textColor="#FFFFFF" />
+
+            <RadioButton
+                android:id="@+id/radioPreset1080p120"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/preset_1080p120"
+                android:textColor="#FFFFFF" />
+
+            <RadioButton
                 android:id="@+id/radioPreset720p60"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -147,6 +161,14 @@
                     android:layout_height="wrap_content"
                     android:text="@string/bitrate_20_mbps"
                     android:textColor="#E2E8F0" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipBitrate24"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/bitrate_24_mbps"
+                    android:textColor="#E2E8F0" />
             </com.google.android.material.chip.ChipGroup>
         </LinearLayout>
 
@@ -182,6 +204,57 @@
                 android:text="@string/codec_hevc"
                 android:textColor="#FFFFFF" />
         </RadioGroup>
+
+        <LinearLayout
+            android:id="@+id/orientationContainer"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:background="#181B22"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="8dp"
+                android:text="@string/orientation_section_title"
+                android:textColor="#E2E8F0"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <RadioGroup
+                android:id="@+id/orientationGroup"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <RadioButton
+                    android:id="@+id/radioOrientationAuto"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:checked="true"
+                    android:text="@string/orientation_auto"
+                    android:textColor="#FFFFFF" />
+
+                <RadioButton
+                    android:id="@+id/radioOrientationPortrait"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="@string/orientation_portrait"
+                    android:textColor="#FFFFFF" />
+
+                <RadioButton
+                    android:id="@+id/radioOrientationLandscape"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="@string/orientation_landscape"
+                    android:textColor="#FFFFFF" />
+            </RadioGroup>
+        </LinearLayout>
 
         <LinearLayout
             android:id="@+id/countdownContainer"
@@ -242,52 +315,139 @@
             </RadioGroup>
         </LinearLayout>
 
-        <RadioGroup
-            android:id="@+id/audioModeGroup"
+        <LinearLayout
+            android:id="@+id/audioContainer"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
             android:background="#181B22"
+            android:orientation="vertical"
             android:padding="16dp">
 
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginBottom="8dp"
-                android:text="@string/audio_section_title"
-                android:textColor="#E2E8F0"
-                android:textSize="15sp"
-                android:textStyle="bold" />
+            <RadioGroup
+                android:id="@+id/audioModeGroup"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content">
 
-            <RadioButton
-                android:id="@+id/radioDualAudio"
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="8dp"
+                    android:text="@string/audio_section_title"
+                    android:textColor="#E2E8F0"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <RadioButton
+                    android:id="@+id/radioDualAudio"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:checked="true"
+                    android:text="@string/audio_dual"
+                    android:textColor="#FFFFFF" />
+
+                <RadioButton
+                    android:id="@+id/radioInternalOnly"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/audio_internal"
+                    android:textColor="#FFFFFF" />
+
+                <RadioButton
+                    android:id="@+id/radioMicOnly"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/audio_mic"
+                    android:textColor="#FFFFFF" />
+
+                <RadioButton
+                    android:id="@+id/radioNoAudio"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/audio_none"
+                    android:textColor="#FFFFFF" />
+            </RadioGroup>
+
+            <LinearLayout
+                android:id="@+id/micGainContainer"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:checked="true"
-                android:text="@string/audio_dual"
-                android:textColor="#FFFFFF" />
+                android:layout_marginTop="12dp"
+                android:orientation="vertical">
 
-            <RadioButton
-                android:id="@+id/radioInternalOnly"
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/audio_mic_gain_label"
+                        android:textColor="#E2E8F0"
+                        android:textSize="13sp" />
+
+                    <TextView
+                        android:id="@+id/tvMicGainValue"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:textColor="#38BDF8"
+                        android:textSize="13sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <SeekBar
+                    android:id="@+id/seekMicGain"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:max="150"
+                    android:progress="100" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/internalGainContainer"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/audio_internal"
-                android:textColor="#FFFFFF" />
+                android:layout_marginTop="8dp"
+                android:orientation="vertical">
 
-            <RadioButton
-                android:id="@+id/radioMicOnly"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/audio_mic"
-                android:textColor="#FFFFFF" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
 
-            <RadioButton
-                android:id="@+id/radioNoAudio"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/audio_none"
-                android:textColor="#FFFFFF" />
-        </RadioGroup>
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/audio_internal_gain_label"
+                        android:textColor="#E2E8F0"
+                        android:textSize="13sp" />
+
+                    <TextView
+                        android:id="@+id/tvInternalGainValue"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:textColor="#38BDF8"
+                        android:textSize="13sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <SeekBar
+                    android:id="@+id/seekInternalGain"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:max="150"
+                    android:progress="100" />
+            </LinearLayout>
+        </LinearLayout>
 
         <LinearLayout
             android:id="@+id/floatingControlsContainer"

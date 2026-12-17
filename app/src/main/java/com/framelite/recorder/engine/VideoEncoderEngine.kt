@@ -27,6 +27,93 @@ class VideoEncoderEngine(
         private const val EOS_DRAIN_TIMEOUT_NS = 1_000_000_000L
         private const val MAX_CODEC_LATENCY_US = 2_000_000L
         private const val MIN_CODEC_SKEW_US = -50_000L
+
+        /**
+         * Queries hardware encoder [MediaCodecInfo.VideoCapabilities] for support of the
+         * 16-pixel-aligned resolution at [fps]. For [fps] <= 60, returns true as a baseline
+         * fallback unless a matching hardware encoder explicitly reports unsupported.
+         * For [fps] > 60 (e.g. 90/120 FPS), requires a matching hardware encoder to support
+         * [MediaCodecInfo.VideoCapabilities.areSizeAndRateSupported].
+         */
+        fun isFrameRateSupported(
+            width: Int,
+            height: Int,
+            fps: Int,
+            useHevc: Boolean = false
+        ): Boolean {
+            if (width <= 0 || height <= 0 || fps <= 0) return false
+            val alignedW = (width and 15.inv()).coerceAtLeast(16)
+            val alignedH = (height and 15.inv()).coerceAtLeast(16)
+
+            val codecInfos = try {
+                MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            } catch (_: Exception) {
+                return fps <= 60
+            } ?: return fps <= 60
+
+            if (useHevc) {
+                when (
+                    checkMimeFrameRateSupport(
+                        codecInfos = codecInfos,
+                        mimeType = MediaFormat.MIMETYPE_VIDEO_HEVC,
+                        alignedWidth = alignedW,
+                        alignedHeight = alignedH,
+                        fps = fps
+                    )
+                ) {
+                    true -> return true
+                    false -> return false
+                    null -> Unit // No hardware HEVC encoder available; falls back to AVC
+                }
+            }
+
+            return checkMimeFrameRateSupport(
+                codecInfos = codecInfos,
+                mimeType = MediaFormat.MIMETYPE_VIDEO_AVC,
+                alignedWidth = alignedW,
+                alignedHeight = alignedH,
+                fps = fps
+            ) ?: (fps <= 60)
+        }
+
+        private fun checkMimeFrameRateSupport(
+            codecInfos: Array<MediaCodecInfo>,
+            mimeType: String,
+            alignedWidth: Int,
+            alignedHeight: Int,
+            fps: Int
+        ): Boolean? {
+            var hasExplicitCapabilities = false
+            for (info in codecInfos) {
+                if (!info.isEncoder || !info.isHardwareAccelerated) continue
+                var matchedType: String? = null
+                val types = info.supportedTypes ?: continue
+                for (type in types) {
+                    if (type.equals(mimeType, ignoreCase = true)) {
+                        matchedType = type
+                        break
+                    }
+                }
+                if (matchedType == null) continue
+
+                val videoCaps = try {
+                    info.getCapabilitiesForType(matchedType)?.videoCapabilities
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+
+                hasExplicitCapabilities = true
+                val supported = try {
+                    videoCaps.areSizeAndRateSupported(alignedWidth, alignedHeight, fps.toDouble())
+                } catch (_: Exception) {
+                    false
+                }
+                if (supported) {
+                    return true
+                }
+            }
+            return if (hasExplicitCapabilities) false else null
+        }
     }
 
     @Volatile
@@ -94,13 +181,11 @@ class VideoEncoderEngine(
     }
 
     private fun hasHardwareEncoder(mimeType: String): Boolean {
-        val codecInfos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        val codecInfos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos ?: return false
         for (info in codecInfos) {
-            if (!info.isEncoder) continue
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !info.isHardwareAccelerated) {
-                continue
-            }
-            for (type in info.supportedTypes) {
+            if (!info.isEncoder || !info.isHardwareAccelerated) continue
+            val types = info.supportedTypes ?: continue
+            for (type in types) {
                 if (type.equals(mimeType, ignoreCase = true)) {
                     return true
                 }

@@ -9,6 +9,12 @@ enum class AudioCaptureMode : Serializable {
     INTERNAL_AND_MIC
 }
 
+enum class CaptureOrientation : Serializable {
+    AUTO,
+    PORTRAIT,
+    LANDSCAPE
+}
+
 enum class QualityPreset(
     val label: String,
     val shortEdgeTarget: Int,
@@ -16,6 +22,8 @@ enum class QualityPreset(
     val videoBitrateBps: Int
 ) : Serializable {
     P1080_60("1080p 60 FPS", 1080, 60, 12_000_000),
+    P1080_90("1080p 90 FPS", 1080, 90, 16_000_000),
+    P1080_120("1080p 120 FPS", 1080, 120, 20_000_000),
     P720_60("720p 60 FPS", 720, 60, 8_000_000),
     P720_30("720p 30 FPS (Battery Saver)", 720, 30, 5_000_000)
 }
@@ -29,7 +37,8 @@ enum class VideoBitrateOption(
     MBPS_8("8 Mbps", 8_000_000),
     MBPS_12("12 Mbps", 12_000_000),
     MBPS_16("16 Mbps", 16_000_000),
-    MBPS_20("20 Mbps", 20_000_000);
+    MBPS_20("20 Mbps", 20_000_000),
+    MBPS_24("24 Mbps", 24_000_000);
 
     fun resolveBitrateBps(preset: QualityPreset): Int = bitrateBps ?: preset.videoBitrateBps
 }
@@ -45,7 +54,10 @@ data class RecordingConfig(
     val audioSampleRate: Int = 48_000,
     val audioBitrateBps: Int = 128_000,
     val showFloatingControls: Boolean = true,
-    val countdownSeconds: Int = 0
+    val countdownSeconds: Int = 0,
+    val orientation: CaptureOrientation = CaptureOrientation.AUTO,
+    val micGainQ8: Int = DEFAULT_GAIN_Q8,
+    val internalAudioGainQ8: Int = DEFAULT_GAIN_Q8
 ) : Serializable {
 
     /**
@@ -70,6 +82,11 @@ data class RecordingConfig(
 
     companion object {
         private const val serialVersionUID: Long = 1L
+        const val DEFAULT_GAIN_Q8 = 204
+        const val MAX_GAIN_Q8 = 384
+
+        fun gainPercentToQ8(percent: Int): Int =
+            ((percent.coerceIn(0, 150) * DEFAULT_GAIN_Q8) + 50) / 100
 
         fun createScaled1080p60(
             screenWidth: Int,
@@ -93,24 +110,36 @@ data class RecordingConfig(
             audioMode: AudioCaptureMode = AudioCaptureMode.INTERNAL_AND_MIC,
             showFloatingControls: Boolean = true,
             videoBitrateBps: Int = preset.videoBitrateBps,
-            countdownSeconds: Int = 0
+            countdownSeconds: Int = 0,
+            orientation: CaptureOrientation = CaptureOrientation.AUTO,
+            micGainQ8: Int = DEFAULT_GAIN_Q8,
+            internalAudioGainQ8: Int = DEFAULT_GAIN_Q8
         ): RecordingConfig {
             val safeWidth = screenWidth.coerceAtLeast(16)
             val safeHeight = screenHeight.coerceAtLeast(16)
+            val (orientedWidth, orientedHeight) = when {
+                orientation == CaptureOrientation.PORTRAIT && safeWidth > safeHeight ->
+                    safeHeight to safeWidth
+                orientation == CaptureOrientation.LANDSCAPE && safeHeight > safeWidth ->
+                    safeHeight to safeWidth
+                else -> safeWidth to safeHeight
+            }
             val safeDpi = densityDpi.coerceAtLeast(1)
             val safeBitrateBps = videoBitrateBps.coerceAtLeast(1_000_000)
             val safeCountdownSeconds = countdownSeconds.coerceAtLeast(0)
-            val shortEdge = minOf(safeWidth, safeHeight)
+            val safeMicGainQ8 = micGainQ8.coerceIn(0, MAX_GAIN_Q8)
+            val safeInternalAudioGainQ8 = internalAudioGainQ8.coerceIn(0, MAX_GAIN_Q8)
+            val shortEdge = minOf(orientedWidth, orientedHeight)
             val (targetW, targetH) = if (shortEdge > preset.shortEdgeTarget) {
-                val scaledW = ((safeWidth.toLong() * preset.shortEdgeTarget) / shortEdge)
+                val scaledW = ((orientedWidth.toLong() * preset.shortEdgeTarget) / shortEdge)
                     .toInt()
                     .coerceAtLeast(16)
-                val scaledH = ((safeHeight.toLong() * preset.shortEdgeTarget) / shortEdge)
+                val scaledH = ((orientedHeight.toLong() * preset.shortEdgeTarget) / shortEdge)
                     .toInt()
                     .coerceAtLeast(16)
                 scaledW to scaledH
             } else {
-                safeWidth to safeHeight
+                orientedWidth to orientedHeight
             }
             return RecordingConfig(
                 rawWidth = targetW,
@@ -121,7 +150,10 @@ data class RecordingConfig(
                 useHevc = useHevc,
                 audioMode = audioMode,
                 showFloatingControls = showFloatingControls,
-                countdownSeconds = safeCountdownSeconds
+                countdownSeconds = safeCountdownSeconds,
+                orientation = orientation,
+                micGainQ8 = safeMicGainQ8,
+                internalAudioGainQ8 = safeInternalAudioGainQ8
             )
         }
     }

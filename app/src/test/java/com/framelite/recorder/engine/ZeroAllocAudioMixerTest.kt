@@ -157,4 +157,83 @@ class ZeroAllocAudioMixerTest {
         val freshPts = tracker.nextChunkPtsUs(1024, captureEndClockUs = 21_333L)
         assertEquals(0L, freshPts)
     }
+
+    @Test
+    fun `mixQ8InPlace supports asymmetric gains and 150 percent boost with clamping`() {
+        val primary = shortArrayOf(1024, -1024, 25_000, -25_000)
+        val secondary = shortArrayOf(1024, -512, 10_000, -10_000)
+        val out = ShortArray(4)
+
+        // Asymmetric: primary 150% (306 Q8 -> ~1.195x), secondary 50% (102 Q8 -> ~0.398x)
+        val count = ZeroAllocAudioMixer.mixQ8InPlace(
+            primary = primary,
+            primaryCount = 4,
+            secondary = secondary,
+            secondaryCount = 4,
+            out = out,
+            primaryGainQ8 = 306,
+            secondaryGainQ8 = 102
+        )
+
+        assertEquals(4, count)
+        // (1024 * 306) shr 8 = 1224; (1024 * 102) shr 8 = 408 -> 1632
+        assertEquals(1632.toShort(), out[0])
+        // (-1024 * 306) shr 8 = -1224; (-512 * 102) shr 8 = -204 -> -1428
+        assertEquals((-1428).toShort(), out[1])
+        // (25000 * 306) shr 8 = 29882; (10000 * 102) shr 8 = 3984 -> 33866 -> clamped 32767
+        assertEquals(Short.MAX_VALUE, out[2])
+        // (-25000 * 306) shr 8 = -29883; (-10000 * 102) shr 8 = -3985 -> -33868 -> clamped -32768
+        assertEquals(Short.MIN_VALUE, out[3])
+    }
+
+    @Test
+    fun `mixQ8InPlace handles muted primary or muted secondary zero gain cleanly`() {
+        val mic = shortArrayOf(2048, -4096, 30_000, -30_000)
+        val internal = shortArrayOf(1024, 512, -2048, 256)
+        val out = ShortArray(4)
+
+        // Mic muted (primaryGainQ8 = 0) while internal audio stays active at 100% (204 Q8)
+        ZeroAllocAudioMixer.mixQ8InPlace(
+            primary = mic,
+            primaryCount = 4,
+            secondary = internal,
+            secondaryCount = 4,
+            out = out,
+            primaryGainQ8 = 0,
+            secondaryGainQ8 = ZeroAllocAudioMixer.GAIN_Q8
+        )
+        assertEquals(((1024 * 204) shr 8).toShort(), out[0])
+        assertEquals(((512 * 204) shr 8).toShort(), out[1])
+        assertEquals(((-2048 * 204) shr 8).toShort(), out[2])
+        assertEquals(((256 * 204) shr 8).toShort(), out[3])
+
+        // Internal muted (secondaryGainQ8 = 0) while mic stays active at max gain 384 Q8 (1.5x)
+        ZeroAllocAudioMixer.mixQ8InPlace(
+            primary = mic,
+            primaryCount = 4,
+            secondary = internal,
+            secondaryCount = 4,
+            out = out,
+            primaryGainQ8 = 384,
+            secondaryGainQ8 = 0
+        )
+        assertEquals(((2048 * 384) shr 8).toShort(), out[0])
+        assertEquals(((-4096 * 384) shr 8).toShort(), out[1])
+        assertEquals(Short.MAX_VALUE, out[2]) // (30000 * 384) shr 8 = 45000 -> 32767
+        assertEquals(Short.MIN_VALUE, out[3]) // (-30000 * 384) shr 8 = -45000 -> -32768
+
+        // Both muted (gain = 0) -> pure silence
+        ZeroAllocAudioMixer.mixQ8InPlace(
+            primary = mic,
+            primaryCount = 4,
+            secondary = internal,
+            secondaryCount = 4,
+            out = out,
+            primaryGainQ8 = 0,
+            secondaryGainQ8 = 0
+        )
+        for (sample in out) {
+            assertEquals(0.toShort(), sample)
+        }
+    }
 }

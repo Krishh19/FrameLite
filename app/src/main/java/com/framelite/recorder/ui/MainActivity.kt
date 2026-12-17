@@ -21,6 +21,7 @@ import android.view.Display
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.SeekBar
 import android.widget.Toast
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -36,8 +37,11 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.framelite.recorder.R
 import com.framelite.recorder.databinding.ActivityMainBinding
+import com.framelite.recorder.databinding.DialogTrimRecordingBinding
 import com.framelite.recorder.databinding.ItemRecordingBinding
+import com.framelite.recorder.engine.VideoEncoderEngine
 import com.framelite.recorder.model.AudioCaptureMode
+import com.framelite.recorder.model.CaptureOrientation
 import com.framelite.recorder.model.QualityPreset
 import com.framelite.recorder.model.RecordingConfig
 import com.framelite.recorder.model.RecordingState
@@ -60,6 +64,9 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_PENDING_DELETE_NAME = "key_pending_delete_name"
         private const val KEY_RETRY_DELETE_AFTER_SENDER = "key_retry_delete_after_sender"
 
+        private const val MIN_TRIM_SOURCE_DURATION_MS = 2_000L
+        private const val REFRESH_RATE_TOLERANCE_HZ = 0.5f
+
         private const val COLOR_STATUS_MUTED = 0xFF9AA4B2.toInt()
         private const val COLOR_STATUS_GREEN = 0xFF4ADE80.toInt()
         private const val COLOR_STATUS_AMBER = 0xFFFBBF24.toInt()
@@ -76,13 +83,20 @@ class MainActivity : AppCompatActivity() {
     )
 
     private lateinit var binding: ActivityMainBinding
+    private lateinit var recorderPreferences: RecorderPreferences
+
     private var pendingConfig: RecordingConfig? = null
     private var isConsentFlowActive = false
+    private var isRestoringPreferences = false
+    private var is90FpsSupported = false
+    private var is120FpsSupported = false
 
     private var pendingDeleteUri: Uri? = null
     private var pendingDeleteDisplayName: String? = null
     private var retryDeleteAfterIntentSender = false
     private var activeDeleteDialog: AlertDialog? = null
+    private var activeTrimDialog: AlertDialog? = null
+    private var activeTrimJob: Job? = null
     private var recordingsLoadJob: Job? = null
     private var lastObservedState: RecordingState? = null
 
@@ -205,6 +219,7 @@ class MainActivity : AppCompatActivity() {
                 savedInstanceState.getBoolean(KEY_RETRY_DELETE_AFTER_SENDER, false)
         }
 
+        recorderPreferences = RecorderPreferences(this)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
@@ -216,11 +231,117 @@ class MainActivity : AppCompatActivity() {
             windowInsets
         }
 
-        binding.qualityPresetGroup.setOnCheckedChangeListener { _, _ -> refreshIdleStatusIfNeeded() }
-        binding.bitrateChipGroup.setOnCheckedStateChangeListener { _, _ -> refreshIdleStatusIfNeeded() }
-        binding.codecGroup.setOnCheckedChangeListener { _, _ -> refreshIdleStatusIfNeeded() }
-        binding.countdownGroup.setOnCheckedChangeListener { _, _ -> refreshIdleStatusIfNeeded() }
-        binding.switchFloatingControls.setOnCheckedChangeListener { _, _ -> refreshOverlayUi() }
+        restorePreferences()
+        setupControlListeners()
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                ScreenRecordService.state.collect { state ->
+                    val previous = lastObservedState
+                    lastObservedState = state
+                    renderState(state)
+                    if (previous != null &&
+                        previous != state &&
+                        (state is RecordingState.Idle || state is RecordingState.Error)
+                    ) {
+                        refreshRecordingsList()
+                    }
+                }
+            }
+        }
+
+        if (savedInstanceState == null) {
+            handleQuickStartIntent(intent)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleQuickStartIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshHighRefreshRatePresetSupport()
+        refreshOverlayUi()
+        refreshRecordingsList()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingConfig?.let { outState.putSerializable(KEY_PENDING_CONFIG, it) }
+        outState.putBoolean(KEY_CONSENT_FLOW_ACTIVE, isConsentFlowActive)
+        pendingDeleteUri?.let { outState.putString(KEY_PENDING_DELETE_URI, it.toString()) }
+        pendingDeleteDisplayName?.let { outState.putString(KEY_PENDING_DELETE_NAME, it) }
+        outState.putBoolean(KEY_RETRY_DELETE_AFTER_SENDER, retryDeleteAfterIntentSender)
+    }
+
+    override fun onDestroy() {
+        activeTrimJob?.cancel()
+        activeTrimJob = null
+        activeTrimDialog?.dismiss()
+        activeTrimDialog = null
+        activeDeleteDialog?.dismiss()
+        activeDeleteDialog = null
+        super.onDestroy()
+    }
+
+    private fun setupControlListeners() {
+        binding.qualityPresetGroup.setOnCheckedChangeListener { _, _ ->
+            persistPreferences()
+            refreshIdleStatusIfNeeded()
+        }
+        binding.bitrateChipGroup.setOnCheckedStateChangeListener { _, _ ->
+            persistPreferences()
+            refreshIdleStatusIfNeeded()
+        }
+        binding.codecGroup.setOnCheckedChangeListener { _, _ ->
+            refreshHighRefreshRatePresetSupport()
+            persistPreferences()
+            refreshIdleStatusIfNeeded()
+        }
+        binding.orientationGroup.setOnCheckedChangeListener { _, _ ->
+            refreshHighRefreshRatePresetSupport()
+            persistPreferences()
+            refreshIdleStatusIfNeeded()
+        }
+        binding.countdownGroup.setOnCheckedChangeListener { _, _ ->
+            persistPreferences()
+            refreshIdleStatusIfNeeded()
+        }
+        binding.audioModeGroup.setOnCheckedChangeListener { _, _ ->
+            refreshAudioGainControlsEnabled(isConfigEditableState(ScreenRecordService.state.value))
+            persistPreferences()
+            refreshIdleStatusIfNeeded()
+        }
+        binding.seekMicGain.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                binding.tvMicGainValue.text = getString(R.string.audio_gain_percent_format, progress)
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                persistPreferences()
+            }
+        })
+        binding.seekInternalGain.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                binding.tvInternalGainValue.text =
+                    getString(R.string.audio_gain_percent_format, progress)
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                persistPreferences()
+            }
+        })
+        binding.switchFloatingControls.setOnCheckedChangeListener { _, _ ->
+            persistPreferences()
+            refreshOverlayUi()
+        }
 
         binding.btnToggleRecord.setOnClickListener {
             when (ScreenRecordService.state.value) {
@@ -256,44 +377,212 @@ class MainActivity : AppCompatActivity() {
                 ).show()
             }
         }
+    }
 
-        lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
-                ScreenRecordService.state.collect { state ->
-                    val previous = lastObservedState
-                    lastObservedState = state
-                    renderState(state)
-                    if (previous != null &&
-                        previous != state &&
-                        (state is RecordingState.Idle || state is RecordingState.Error)
-                    ) {
-                        refreshRecordingsList()
+    private fun restorePreferences() {
+        val saved = recorderPreferences.load()
+        var presetNeedsFallbackPersist = false
+
+        isRestoringPreferences = true
+        try {
+            if (saved.useHevc) {
+                binding.radioCodecHevc.isChecked = true
+            } else {
+                binding.radioCodecAvc.isChecked = true
+            }
+
+            val bitrateChipId = when (saved.bitrateOption) {
+                VideoBitrateOption.AUTO -> R.id.chipBitrateAuto
+                VideoBitrateOption.MBPS_5 -> R.id.chipBitrate5
+                VideoBitrateOption.MBPS_8 -> R.id.chipBitrate8
+                VideoBitrateOption.MBPS_12 -> R.id.chipBitrate12
+                VideoBitrateOption.MBPS_16 -> R.id.chipBitrate16
+                VideoBitrateOption.MBPS_20 -> R.id.chipBitrate20
+                VideoBitrateOption.MBPS_24 -> R.id.chipBitrate24
+            }
+            binding.bitrateChipGroup.check(bitrateChipId)
+
+            val orientationRadioId = when (saved.orientation) {
+                CaptureOrientation.AUTO -> R.id.radioOrientationAuto
+                CaptureOrientation.PORTRAIT -> R.id.radioOrientationPortrait
+                CaptureOrientation.LANDSCAPE -> R.id.radioOrientationLandscape
+            }
+            binding.orientationGroup.check(orientationRadioId)
+
+            val countdownRadioId = when (saved.countdownSeconds) {
+                3 -> R.id.radioCountdown3s
+                5 -> R.id.radioCountdown5s
+                10 -> R.id.radioCountdown10s
+                else -> R.id.radioCountdownOff
+            }
+            binding.countdownGroup.check(countdownRadioId)
+
+            val audioRadioId = when (saved.audioMode) {
+                AudioCaptureMode.INTERNAL_AND_MIC -> R.id.radioDualAudio
+                AudioCaptureMode.INTERNAL_ONLY -> R.id.radioInternalOnly
+                AudioCaptureMode.MIC_ONLY -> R.id.radioMicOnly
+                AudioCaptureMode.NONE -> R.id.radioNoAudio
+            }
+            binding.audioModeGroup.check(audioRadioId)
+
+            binding.seekMicGain.progress = saved.micGainPercent
+            binding.tvMicGainValue.text =
+                getString(R.string.audio_gain_percent_format, saved.micGainPercent)
+            binding.seekInternalGain.progress = saved.internalGainPercent
+            binding.tvInternalGainValue.text =
+                getString(R.string.audio_gain_percent_format, saved.internalGainPercent)
+
+            binding.switchFloatingControls.isChecked = saved.showFloatingControls
+
+            refreshHighRefreshRatePresetSupport()
+
+            val targetPresetId = when (saved.qualityPreset) {
+                QualityPreset.P1080_120 -> when {
+                    is120FpsSupported -> R.id.radioPreset1080p120
+                    is90FpsSupported -> {
+                        presetNeedsFallbackPersist = true
+                        R.id.radioPreset1080p90
+                    }
+                    else -> {
+                        presetNeedsFallbackPersist = true
+                        R.id.radioPreset1080p60
                     }
                 }
+                QualityPreset.P1080_90 -> if (is90FpsSupported) {
+                    R.id.radioPreset1080p90
+                } else {
+                    presetNeedsFallbackPersist = true
+                    R.id.radioPreset1080p60
+                }
+                QualityPreset.P720_60 -> R.id.radioPreset720p60
+                QualityPreset.P720_30 -> R.id.radioPreset720p30
+                QualityPreset.P1080_60 -> R.id.radioPreset1080p60
+            }
+            binding.qualityPresetGroup.check(targetPresetId)
+            refreshAudioGainControlsEnabled(isConfigEditableState(ScreenRecordService.state.value))
+        } finally {
+            isRestoringPreferences = false
+        }
+
+        if (presetNeedsFallbackPersist) {
+            persistPreferences()
+        }
+    }
+
+    private fun persistPreferences() {
+        if (isRestoringPreferences) return
+        recorderPreferences.save(
+            RecorderSettings(
+                qualityPreset = selectedQualityPreset(),
+                bitrateOption = selectedBitrateOption(),
+                useHevc = selectedUseHevc(),
+                orientation = selectedOrientation(),
+                audioMode = selectedAudioMode(),
+                micGainPercent = binding.seekMicGain.progress,
+                internalGainPercent = binding.seekInternalGain.progress,
+                countdownSeconds = selectedCountdownSeconds(),
+                showFloatingControls = binding.switchFloatingControls.isChecked
+            )
+        )
+    }
+
+    private fun handleQuickStartIntent(launchIntent: Intent?) {
+        if (launchIntent?.getBooleanExtra(ScreenRecordService.EXTRA_QUICK_START, false) == true) {
+            launchIntent.removeExtra(ScreenRecordService.EXTRA_QUICK_START)
+            if (ScreenRecordService.state.value is RecordingState.Idle && !isConsentFlowActive) {
+                initiateRecordingFlow()
             }
         }
     }
 
-    override fun onResume() {
-        super.onResume()
-        refreshOverlayUi()
-        refreshRecordingsList()
+    private fun refreshHighRefreshRatePresetSupport() {
+        val metrics = getScreenMetrics()
+        val maxDisplayHz = getMaxDisplayRefreshRateHz()
+        val useHevc = selectedUseHevc()
+        val orientation = selectedOrientation()
+
+        is90FpsSupported = isHighRefreshPresetSupported(
+            preset = QualityPreset.P1080_90,
+            metrics = metrics,
+            useHevc = useHevc,
+            orientation = orientation,
+            maxDisplayHz = maxDisplayHz
+        )
+        is120FpsSupported = isHighRefreshPresetSupported(
+            preset = QualityPreset.P1080_120,
+            metrics = metrics,
+            useHevc = useHevc,
+            orientation = orientation,
+            maxDisplayHz = maxDisplayHz
+        )
+
+        val label90 = getString(R.string.preset_1080p90)
+        binding.radioPreset1080p90.text = if (is90FpsSupported) {
+            label90
+        } else {
+            getString(R.string.preset_unsupported_format, label90)
+        }
+
+        val label120 = getString(R.string.preset_1080p120)
+        binding.radioPreset1080p120.text = if (is120FpsSupported) {
+            label120
+        } else {
+            getString(R.string.preset_unsupported_format, label120)
+        }
+
+        if (binding.radioPreset1080p120.isChecked && !is120FpsSupported) {
+            binding.qualityPresetGroup.check(
+                if (is90FpsSupported) R.id.radioPreset1080p90 else R.id.radioPreset1080p60
+            )
+        } else if (binding.radioPreset1080p90.isChecked && !is90FpsSupported) {
+            binding.qualityPresetGroup.check(R.id.radioPreset1080p60)
+        }
+
+        applyPresetControlsEnabled(isConfigEditableState(ScreenRecordService.state.value))
     }
 
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        pendingConfig?.let { outState.putSerializable(KEY_PENDING_CONFIG, it) }
-        outState.putBoolean(KEY_CONSENT_FLOW_ACTIVE, isConsentFlowActive)
-        pendingDeleteUri?.let { outState.putString(KEY_PENDING_DELETE_URI, it.toString()) }
-        pendingDeleteDisplayName?.let { outState.putString(KEY_PENDING_DELETE_NAME, it) }
-        outState.putBoolean(KEY_RETRY_DELETE_AFTER_SENDER, retryDeleteAfterIntentSender)
+    private fun isHighRefreshPresetSupported(
+        preset: QualityPreset,
+        metrics: ScreenMetrics,
+        useHevc: Boolean,
+        orientation: CaptureOrientation,
+        maxDisplayHz: Float
+    ): Boolean {
+        if (maxDisplayHz + REFRESH_RATE_TOLERANCE_HZ < preset.fps.toFloat()) {
+            return false
+        }
+        val probeConfig = RecordingConfig.createForPreset(
+            screenWidth = metrics.width,
+            screenHeight = metrics.height,
+            densityDpi = metrics.densityDpi,
+            preset = preset,
+            useHevc = useHevc,
+            orientation = orientation
+        )
+        return VideoEncoderEngine.isFrameRateSupported(
+            width = probeConfig.alignedWidth,
+            height = probeConfig.alignedHeight,
+            fps = preset.fps,
+            useHevc = useHevc
+        )
     }
 
-    override fun onDestroy() {
-        activeDeleteDialog?.dismiss()
-        activeDeleteDialog = null
-        super.onDestroy()
+    private fun getMaxDisplayRefreshRateHz(): Float {
+        val activeDisplay = getCurrentDisplay() ?: return 60f
+        val modeMaxHz = activeDisplay.supportedModes?.maxOfOrNull { it.refreshRate } ?: 0f
+        return maxOf(modeMaxHz, activeDisplay.refreshRate, 60f)
     }
+
+    private fun getCurrentDisplay(): Display? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display?.let { return it }
+        }
+        val displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        return displayManager?.getDisplay(Display.DEFAULT_DISPLAY) ?: readLegacyDefaultDisplay()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readLegacyDefaultDisplay(): Display? = windowManager.defaultDisplay
 
     private fun refreshIdleStatusIfNeeded() {
         if (ScreenRecordService.state.value is RecordingState.Idle) {
@@ -304,6 +593,7 @@ class MainActivity : AppCompatActivity() {
     private fun initiateRecordingFlow() {
         if (isConsentFlowActive) return
 
+        persistPreferences()
         val config = buildSelectedConfig()
         pendingConfig = config
 
@@ -362,12 +652,21 @@ class MainActivity : AppCompatActivity() {
             audioMode = selectedAudioMode(),
             showFloatingControls = binding.switchFloatingControls.isChecked,
             videoBitrateBps = resolvedBitrateBps,
-            countdownSeconds = selectedCountdownSeconds()
+            countdownSeconds = selectedCountdownSeconds(),
+            orientation = selectedOrientation(),
+            micGainQ8 = RecordingConfig.gainPercentToQ8(binding.seekMicGain.progress),
+            internalAudioGainQ8 = RecordingConfig.gainPercentToQ8(binding.seekInternalGain.progress)
         )
     }
 
     private fun selectedQualityPreset(): QualityPreset =
         when (binding.qualityPresetGroup.checkedRadioButtonId) {
+            R.id.radioPreset1080p90 -> if (is90FpsSupported) QualityPreset.P1080_90 else QualityPreset.P1080_60
+            R.id.radioPreset1080p120 -> when {
+                is120FpsSupported -> QualityPreset.P1080_120
+                is90FpsSupported -> QualityPreset.P1080_90
+                else -> QualityPreset.P1080_60
+            }
             R.id.radioPreset720p60 -> QualityPreset.P720_60
             R.id.radioPreset720p30 -> QualityPreset.P720_30
             else -> QualityPreset.P1080_60
@@ -380,7 +679,15 @@ class MainActivity : AppCompatActivity() {
             R.id.chipBitrate12 -> VideoBitrateOption.MBPS_12
             R.id.chipBitrate16 -> VideoBitrateOption.MBPS_16
             R.id.chipBitrate20 -> VideoBitrateOption.MBPS_20
+            R.id.chipBitrate24 -> VideoBitrateOption.MBPS_24
             else -> VideoBitrateOption.AUTO
+        }
+
+    private fun selectedOrientation(): CaptureOrientation =
+        when (binding.orientationGroup.checkedRadioButtonId) {
+            R.id.radioOrientationPortrait -> CaptureOrientation.PORTRAIT
+            R.id.radioOrientationLandscape -> CaptureOrientation.LANDSCAPE
+            else -> CaptureOrientation.AUTO
         }
 
     private fun selectedCountdownSeconds(): Int =
@@ -490,10 +797,152 @@ class MainActivity : AppCompatActivity() {
             ).filter { it.isNotEmpty() }
             itemBinding.tvRecordingMeta.text = metaParts.joinToString(separator = " • ")
 
+            val canTrim = recording.durationMs >= MIN_TRIM_SOURCE_DURATION_MS
+            itemBinding.btnTrimRecording.isEnabled = canTrim
+            itemBinding.btnTrimRecording.alpha = if (canTrim) 1f else 0.45f
+
             itemBinding.btnPlayRecording.setOnClickListener { playRecording(recording) }
+            itemBinding.btnTrimRecording.setOnClickListener { showTrimDialog(recording) }
             itemBinding.btnShareRecording.setOnClickListener { shareRecording(recording) }
             itemBinding.btnDeleteRecording.setOnClickListener { confirmDeleteRecording(recording) }
             container.addView(itemBinding.root)
+        }
+    }
+
+    private fun showTrimDialog(recording: SavedRecording) {
+        if (recording.durationMs < MIN_TRIM_SOURCE_DURATION_MS) return
+
+        activeTrimJob?.cancel()
+        activeTrimJob = null
+        activeTrimDialog?.dismiss()
+
+        val dialogBinding = DialogTrimRecordingBinding.inflate(layoutInflater)
+        val totalDurationMs = recording.durationMs.coerceAtLeast(MIN_TRIM_SOURCE_DURATION_MS)
+        val maxStep = (totalDurationMs / 1_000L).toInt().coerceAtLeast(2)
+
+        fun stepToMs(step: Int): Long =
+            if (step >= maxStep) totalDurationMs else step.toLong() * 1_000L
+
+        fun updateTrimLabels() {
+            val startMs = stepToMs(dialogBinding.seekTrimStart.progress)
+            val endMs = stepToMs(dialogBinding.seekTrimEnd.progress)
+            val spanMs = (endMs - startMs).coerceAtLeast(0L)
+            val startText = formatElapsed(startMs / 1_000L)
+            val endText = formatElapsed(endMs / 1_000L)
+            val spanText = formatElapsed(spanMs / 1_000L)
+            dialogBinding.tvTrimStartValue.text = startText
+            dialogBinding.tvTrimEndValue.text = endText
+            dialogBinding.tvTrimRangeSummary.text = getString(
+                R.string.dialog_trim_range_summary,
+                startText,
+                endText,
+                spanText
+            )
+        }
+
+        dialogBinding.tvTrimFileName.text = recording.displayName
+        dialogBinding.seekTrimStart.max = maxStep
+        dialogBinding.seekTrimEnd.max = maxStep
+        dialogBinding.seekTrimStart.progress = 0
+        dialogBinding.seekTrimEnd.progress = maxStep
+        updateTrimLabels()
+
+        dialogBinding.seekTrimStart.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val clampedStart = progress.coerceAtMost(maxStep - 1)
+                if (dialogBinding.seekTrimStart.progress != clampedStart) {
+                    dialogBinding.seekTrimStart.progress = clampedStart
+                }
+                if (dialogBinding.seekTrimEnd.progress <= clampedStart) {
+                    dialogBinding.seekTrimEnd.progress = (clampedStart + 1).coerceAtMost(maxStep)
+                }
+                updateTrimLabels()
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+        })
+
+        dialogBinding.seekTrimEnd.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val clampedEnd = progress.coerceAtLeast(1)
+                if (dialogBinding.seekTrimEnd.progress != clampedEnd) {
+                    dialogBinding.seekTrimEnd.progress = clampedEnd
+                }
+                if (dialogBinding.seekTrimStart.progress >= clampedEnd) {
+                    dialogBinding.seekTrimStart.progress = (clampedEnd - 1).coerceAtLeast(0)
+                }
+                updateTrimLabels()
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+        })
+
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.dialog_trim_title)
+            .setView(dialogBinding.root)
+            .setNegativeButton(R.string.dialog_cancel, null)
+            .setPositiveButton(R.string.dialog_trim_confirm, null)
+            .create()
+
+        dialog.setOnDismissListener {
+            activeTrimJob?.cancel()
+            activeTrimJob = null
+            if (activeTrimDialog === dialog) {
+                activeTrimDialog = null
+            }
+        }
+
+        activeTrimDialog = dialog
+        dialog.show()
+
+        val positiveButton = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        positiveButton.setOnClickListener {
+            val startMs = stepToMs(dialogBinding.seekTrimStart.progress)
+            val endMs = stepToMs(dialogBinding.seekTrimEnd.progress)
+
+            dialogBinding.seekTrimStart.isEnabled = false
+            dialogBinding.seekTrimEnd.isEnabled = false
+            positiveButton.isEnabled = false
+            dialogBinding.trimProgressContainer.visibility = View.VISIBLE
+
+            activeTrimJob?.cancel()
+            activeTrimJob = lifecycleScope.launch {
+                val result = LosslessVideoTrimmer.trim(
+                    contentResolver = contentResolver,
+                    sourceUri = recording.contentUriString.toUri(),
+                    sourceDisplayName = recording.displayName,
+                    startMs = startMs,
+                    endMs = endMs,
+                    totalDurationMs = totalDurationMs
+                )
+
+                when (result) {
+                    is LosslessVideoTrimmer.TrimResult.Success -> {
+                        dialog.dismiss()
+                        Toast.makeText(
+                            this@MainActivity,
+                            getString(R.string.toast_trim_success, result.outputDisplayName),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        refreshRecordingsList()
+                    }
+                    is LosslessVideoTrimmer.TrimResult.Failure -> {
+                        dialogBinding.seekTrimStart.isEnabled = true
+                        dialogBinding.seekTrimEnd.isEnabled = true
+                        positiveButton.isEnabled = true
+                        dialogBinding.trimProgressContainer.visibility = View.GONE
+                        Toast.makeText(
+                            this@MainActivity,
+                            getString(R.string.toast_trim_failed, result.message),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
         }
     }
 
@@ -665,16 +1114,49 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun isConfigEditableState(state: RecordingState): Boolean =
+        state is RecordingState.Idle || state is RecordingState.Error
+
     private fun setConfigControlsEnabled(enabled: Boolean) {
-        setViewGroupChildrenEnabled(binding.qualityPresetGroup, enabled)
+        applyPresetControlsEnabled(enabled)
         setViewGroupChildrenEnabled(binding.bitrateChipGroup, enabled)
         binding.bitrateContainer.alpha = if (enabled) 1f else 0.55f
         setViewGroupChildrenEnabled(binding.codecGroup, enabled)
+        setViewGroupChildrenEnabled(binding.orientationGroup, enabled)
+        binding.orientationContainer.alpha = if (enabled) 1f else 0.55f
         setViewGroupChildrenEnabled(binding.countdownGroup, enabled)
         binding.countdownContainer.alpha = if (enabled) 1f else 0.55f
         setViewGroupChildrenEnabled(binding.audioModeGroup, enabled)
+        binding.audioContainer.alpha = if (enabled) 1f else 0.55f
+        refreshAudioGainControlsEnabled(enabled)
         binding.switchFloatingControls.isEnabled = enabled
         binding.floatingControlsContainer.alpha = if (enabled) 1f else 0.55f
+    }
+
+    private fun applyPresetControlsEnabled(enabled: Boolean) {
+        binding.qualityPresetGroup.isEnabled = enabled
+        binding.qualityPresetGroup.alpha = if (enabled) 1f else 0.55f
+        binding.radioPreset1080p60.isEnabled = enabled
+        binding.radioPreset720p60.isEnabled = enabled
+        binding.radioPreset720p30.isEnabled = enabled
+        binding.radioPreset1080p90.isEnabled = enabled && is90FpsSupported
+        binding.radioPreset1080p90.alpha = if (is90FpsSupported) 1f else 0.55f
+        binding.radioPreset1080p120.isEnabled = enabled && is120FpsSupported
+        binding.radioPreset1080p120.alpha = if (is120FpsSupported) 1f else 0.55f
+    }
+
+    private fun refreshAudioGainControlsEnabled(controlsEnabled: Boolean) {
+        val audioMode = selectedAudioMode()
+        val micEnabled = controlsEnabled &&
+            (audioMode == AudioCaptureMode.MIC_ONLY || audioMode == AudioCaptureMode.INTERNAL_AND_MIC)
+        val internalEnabled = controlsEnabled &&
+            (audioMode == AudioCaptureMode.INTERNAL_ONLY || audioMode == AudioCaptureMode.INTERNAL_AND_MIC)
+
+        binding.seekMicGain.isEnabled = micEnabled
+        binding.micGainContainer.alpha = if (micEnabled) 1f else 0.45f
+
+        binding.seekInternalGain.isEnabled = internalEnabled
+        binding.internalGainContainer.alpha = if (internalEnabled) 1f else 0.45f
     }
 
     private fun setViewGroupChildrenEnabled(group: ViewGroup, enabled: Boolean) {
