@@ -1,0 +1,590 @@
+package com.framelite.recorder.service
+
+import android.Manifest
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
+import android.provider.Settings
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.framelite.recorder.R
+import com.framelite.recorder.engine.MuxerSyncController
+import com.framelite.recorder.engine.VideoEncoderEngine
+import com.framelite.recorder.engine.ZeroAllocAudioMixer
+import com.framelite.recorder.model.RecordingConfig
+import com.framelite.recorder.model.RecordingState
+import com.framelite.recorder.overlay.FloatingControlOverlay
+import com.framelite.recorder.ui.MainActivity
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+
+class ScreenRecordService : Service() {
+
+    companion object {
+        private const val TAG = "ScreenRecordService"
+        private const val CHANNEL_ID = "framelite_recording_channel"
+        private const val NOTIFICATION_ID = 1001
+
+        const val ACTION_START = "com.framelite.recorder.action.START"
+        const val ACTION_TOGGLE_PAUSE = "com.framelite.recorder.action.TOGGLE_PAUSE"
+        const val ACTION_STOP = "com.framelite.recorder.action.STOP"
+
+        const val EXTRA_RESULT_CODE = "extra_result_code"
+        const val EXTRA_RESULT_DATA = "extra_result_data"
+        const val EXTRA_CONFIG = "extra_config"
+
+        private val _state = MutableStateFlow<RecordingState>(RecordingState.Idle)
+        val state: StateFlow<RecordingState> = _state.asStateFlow()
+
+        fun buildStartIntent(
+            context: Context,
+            resultCode: Int,
+            resultData: Intent,
+            config: RecordingConfig
+        ): Intent = Intent(context, ScreenRecordService::class.java).apply {
+            action = ACTION_START
+            putExtra(EXTRA_RESULT_CODE, resultCode)
+            putExtra(EXTRA_RESULT_DATA, resultData)
+            putExtra(EXTRA_CONFIG, config)
+        }
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var muxerSync: MuxerSyncController? = null
+    private var videoEngine: VideoEncoderEngine? = null
+    private var audioMixer: ZeroAllocAudioMixer? = null
+    private var overlay: FloatingControlOverlay? = null
+
+    private var outputUri: Uri? = null
+    private var outputPfd: ParcelFileDescriptor? = null
+
+    private var activeSeconds = 0L
+    private var remainingCountdownSeconds = 0
+    private var pendingConfig: RecordingConfig? = null
+
+    @Volatile
+    private var isPaused = false
+    private val isSessionActive = AtomicBoolean(false)
+    private val isCaptureActive = AtomicBoolean(false)
+    private val isShuttingDown = AtomicBoolean(false)
+    private val isScreenOffReceiverRegistered = AtomicBoolean(false)
+
+    private val countdownRunnable = object : Runnable {
+        override fun run() {
+            if (!isSessionActive.get() || isShuttingDown.get() || isCaptureActive.get()) return
+            remainingCountdownSeconds--
+            if (remainingCountdownSeconds > 0) {
+                _state.value = RecordingState.Countdown(remainingCountdownSeconds)
+                overlay?.updateCountdown(remainingCountdownSeconds)
+                postNotificationIfAllowed(buildCountdownNotification(remainingCountdownSeconds))
+                mainHandler.postDelayed(this, 1_000L)
+            } else {
+                val projection = mediaProjection
+                val config = pendingConfig
+                pendingConfig = null
+                if (projection == null || config == null) {
+                    stopRecordingAndShutdown(errorMessage = "Recording session cancelled before capture start")
+                    return
+                }
+                try {
+                    beginActiveCapture(projection, config)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to start capture after countdown", e)
+                    stopRecordingAndShutdown(errorMessage = e.message ?: "Failed to start recording")
+                }
+            }
+        }
+    }
+
+    private val timerRunnable = object : Runnable {
+        override fun run() {
+            if (!isSessionActive.get() || !isCaptureActive.get() || isShuttingDown.get()) return
+            if (!isPaused) {
+                activeSeconds++
+                _state.value = RecordingState.Recording(activeSeconds)
+                overlay?.updateState(activeSeconds, isPaused = false)
+            }
+            mainHandler.postDelayed(this, 1_000L)
+        }
+    }
+
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            // Triggered when user taps Android 15+ status bar chip or system revokes projection
+            Log.i(TAG, "System MediaProjection.Callback.onStop() invoked")
+            stopRecordingAndShutdown()
+        }
+    }
+
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF && isSessionActive.get()) {
+                Log.i(TAG, "Screen turned off (ACTION_SCREEN_OFF); stopping and finalizing recording")
+                stopRecordingAndShutdown()
+            }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> {
+                if (isSessionActive.get()) return START_NOT_STICKY
+                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(EXTRA_RESULT_DATA)
+                }
+                val config: RecordingConfig? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getSerializableExtra(EXTRA_CONFIG, RecordingConfig::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getSerializableExtra(EXTRA_CONFIG) as? RecordingConfig
+                }
+
+                if (resultCode == Activity.RESULT_OK && resultData != null && config != null) {
+                    startRecordingSession(resultCode, resultData, config)
+                } else {
+                    stopSelf()
+                }
+            }
+            ACTION_TOGGLE_PAUSE -> togglePause()
+            ACTION_STOP -> stopRecordingAndShutdown()
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startRecordingSession(
+        resultCode: Int,
+        resultData: Intent,
+        config: RecordingConfig
+    ) {
+        isShuttingDown.set(false)
+        isCaptureActive.set(false)
+        isPaused = false
+        activeSeconds = 0L
+        remainingCountdownSeconds = 0
+        pendingConfig = null
+        _state.value = RecordingState.Idle
+
+        try {
+            val hasRecordAudioPermission = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+
+            // 1. Promote to typed ForegroundService BEFORE calling getMediaProjection()
+            val serviceType = if (
+                config.usesMicrophone &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                hasRecordAudioPermission
+            ) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            }
+
+            val initialCountdown = config.countdownSeconds.coerceAtLeast(0)
+            val initialNotification = if (initialCountdown > 0) {
+                buildCountdownNotification(initialCountdown)
+            } else {
+                buildNotification(isPaused = false)
+            }
+
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                initialNotification,
+                serviceType
+            )
+
+            if (config.hasAudio && !hasRecordAudioPermission) {
+                throw SecurityException("RECORD_AUDIO permission is required for ${config.audioMode}")
+            }
+
+            // 2. Obtain single-use MediaProjection & register mandatory Android 14+ callback
+            val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val projection = projectionManager.getMediaProjection(resultCode, resultData)
+                ?: throw IllegalStateException("MediaProjection returned null")
+            projection.registerCallback(projectionCallback, mainHandler)
+            mediaProjection = projection
+
+            isSessionActive.set(true)
+            registerScreenOffReceiver()
+
+            if (initialCountdown > 0) {
+                pendingConfig = config
+                remainingCountdownSeconds = initialCountdown
+                _state.value = RecordingState.Countdown(initialCountdown)
+
+                if (config.showFloatingControls && Settings.canDrawOverlays(this)) {
+                    overlay = FloatingControlOverlay(
+                        context = this,
+                        onTogglePause = { togglePause() },
+                        onStop = { stopRecordingAndShutdown() }
+                    ).also { it.show(initialCountdownSeconds = initialCountdown) }
+                }
+
+                mainHandler.postDelayed(countdownRunnable, 1_000L)
+            } else {
+                beginActiveCapture(projection, config)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start recording session", e)
+            stopRecordingAndShutdown(errorMessage = e.message ?: "Failed to start recording")
+        }
+    }
+
+    private fun beginActiveCapture(
+        projection: MediaProjection,
+        config: RecordingConfig
+    ) {
+        // 3. Open Scoped Storage MediaStore FileDescriptor for zero-copy disk writes
+        val (uri, pfd) = createPendingVideoFileDescriptor()
+        outputUri = uri
+        outputPfd = pfd
+
+        // 4. Initialize Muxer, Video Surface Encoder & Zero-Alloc Audio Mixer
+        val sync = MuxerSyncController(pfd.fileDescriptor, expectAudioTrack = config.hasAudio)
+        muxerSync = sync
+
+        val video = VideoEncoderEngine(config, sync) { err ->
+            mainHandler.post {
+                stopRecordingAndShutdown(errorMessage = err)
+            }
+        }
+        val encoderSurface = video.prepareAndStart()
+        videoEngine = video
+
+        if (config.hasAudio) {
+            val audio = ZeroAllocAudioMixer(config, projection, sync) { err ->
+                mainHandler.post {
+                    stopRecordingAndShutdown(errorMessage = err)
+                }
+            }
+            audio.prepareAndStart()
+            audioMixer = audio
+        }
+
+        // 5. Connect VirtualDisplay directly to MediaCodec Input Surface (Zero-Copy)
+        virtualDisplay = projection.createVirtualDisplay(
+            "FrameLite60FPS",
+            config.alignedWidth,
+            config.alignedHeight,
+            config.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            encoderSurface,
+            null,
+            mainHandler
+        )
+
+        isPaused = false
+        activeSeconds = 0L
+        isCaptureActive.set(true)
+        _state.value = RecordingState.Recording(0L)
+
+        if (overlay == null && config.showFloatingControls && Settings.canDrawOverlays(this)) {
+            overlay = FloatingControlOverlay(
+                context = this,
+                onTogglePause = { togglePause() },
+                onStop = { stopRecordingAndShutdown() }
+            ).also { it.show() }
+        } else {
+            overlay?.updateState(0L, isPaused = false)
+        }
+
+        postNotificationIfAllowed(buildNotification(isPaused = false))
+        mainHandler.postDelayed(timerRunnable, 1_000L)
+    }
+
+    private fun togglePause() {
+        if (!isSessionActive.get() || !isCaptureActive.get() || isShuttingDown.get()) return
+        val nextPaused = !isPaused
+        isPaused = nextPaused
+
+        if (nextPaused) {
+            muxerSync?.setPaused(true)
+            try {
+                virtualDisplay?.setSurface(null)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to detach VirtualDisplay surface on pause", e)
+            }
+            _state.value = RecordingState.Paused(activeSeconds)
+        } else {
+            muxerSync?.setPaused(false)
+            try {
+                val surface = videoEngine?.inputSurface
+                if (surface != null && surface.isValid) {
+                    virtualDisplay?.setSurface(surface)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to re-attach VirtualDisplay surface on resume", e)
+            }
+            videoEngine?.requestSyncFrame()
+            _state.value = RecordingState.Recording(activeSeconds)
+        }
+
+        overlay?.updateState(activeSeconds, nextPaused)
+        postNotificationIfAllowed(buildNotification(nextPaused))
+    }
+
+    private fun stopRecordingAndShutdown(errorMessage: String? = null) {
+        if (!isShuttingDown.compareAndSet(false, true)) {
+            return
+        }
+
+        val wasSessionActive = isSessionActive.getAndSet(false)
+        val wasCaptureActive = isCaptureActive.getAndSet(false)
+        val isError = errorMessage != null
+
+        if (isError) {
+            _state.value = RecordingState.Error(errorMessage!!)
+        } else if (wasSessionActive || _state.value !is RecordingState.Idle) {
+            _state.value = RecordingState.Stopping
+        }
+
+        mainHandler.removeCallbacks(countdownRunnable)
+        mainHandler.removeCallbacks(timerRunnable)
+        pendingConfig = null
+        remainingCountdownSeconds = 0
+        unregisterScreenOffReceiver()
+
+        val currentOverlay = overlay
+        overlay = null
+        if (currentOverlay != null) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                currentOverlay.dismiss()
+            } else {
+                mainHandler.post { currentOverlay.dismiss() }
+            }
+        }
+
+        try {
+            virtualDisplay?.release()
+        } catch (_: Exception) { }
+        virtualDisplay = null
+
+        audioMixer?.stopAndRelease()
+        audioMixer = null
+
+        videoEngine?.stopAndRelease()
+        videoEngine = null
+
+        muxerSync?.stopAndRelease()
+        muxerSync = null
+
+        try {
+            mediaProjection?.unregisterCallback(projectionCallback)
+            mediaProjection?.stop()
+        } catch (_: Exception) { }
+        mediaProjection = null
+
+        finalizePendingMediaStoreFile(deleteEmptyUnstarted = isError && !wasCaptureActive)
+
+        isPaused = false
+        activeSeconds = 0L
+
+        if (!isError) {
+            _state.value = RecordingState.Idle
+        }
+
+        try {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) { }
+        stopSelf()
+    }
+
+    private fun registerScreenOffReceiver() {
+        if (isScreenOffReceiverRegistered.compareAndSet(false, true)) {
+            ContextCompat.registerReceiver(
+                this,
+                screenOffReceiver,
+                IntentFilter(Intent.ACTION_SCREEN_OFF),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        }
+    }
+
+    private fun unregisterScreenOffReceiver() {
+        if (isScreenOffReceiverRegistered.compareAndSet(true, false)) {
+            try {
+                unregisterReceiver(screenOffReceiver)
+            } catch (_: IllegalArgumentException) {
+            }
+        }
+    }
+
+    private fun createPendingVideoFileDescriptor(): Pair<Uri, ParcelFileDescriptor> {
+        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val displayName = "FrameLite_${timestamp}_60fps.mp4"
+
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/FrameLite")
+            put(MediaStore.Video.Media.IS_PENDING, 1)
+        }
+
+        val resolver = contentResolver
+        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+            ?: throw IllegalStateException("Failed to create MediaStore entry")
+        val pfd = resolver.openFileDescriptor(uri, "w")
+            ?: throw IllegalStateException("Failed to open ParcelFileDescriptor")
+
+        return uri to pfd
+    }
+
+    private fun finalizePendingMediaStoreFile(deleteEmptyUnstarted: Boolean) {
+        try {
+            outputPfd?.close()
+        } catch (_: Exception) { }
+        outputPfd = null
+
+        outputUri?.let { uri ->
+            try {
+                if (deleteEmptyUnstarted) {
+                    contentResolver.delete(uri, null, null)
+                } else {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Video.Media.IS_PENDING, 0)
+                    }
+                    contentResolver.update(uri, values, null, null)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to finalize MediaStore video", e)
+            }
+        }
+        outputUri = null
+    }
+
+    private fun createNotificationChannel() {
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.notification_channel_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "Active 60 FPS screen recording controls"
+            setShowBadge(false)
+        }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(channel)
+    }
+
+    private fun postNotificationIfAllowed(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIFICATION_ID, notification)
+    }
+
+    private fun createOpenMainActivityIntent(): PendingIntent =
+        PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+    private fun createServiceActionIntent(requestCode: Int, action: String): PendingIntent =
+        PendingIntent.getService(
+            this,
+            requestCode,
+            Intent(this, ScreenRecordService::class.java).apply { this.action = action },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+    private fun buildCountdownNotification(remainingSeconds: Int): Notification =
+        NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle("FrameLite — Starting in ${remainingSeconds}s...")
+            .setContentText("Tap Cancel to abort recording")
+            .setContentIntent(createOpenMainActivityIntent())
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .addAction(
+                0,
+                "Cancel",
+                createServiceActionIntent(requestCode = 2, action = ACTION_STOP)
+            )
+            .build()
+
+    private fun buildNotification(isPaused: Boolean): Notification =
+        NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle(if (isPaused) "FrameLite — Paused" else "FrameLite — Recording 60 FPS")
+            .setContentText("Tap Stop to save MP4 to Movies/FrameLite")
+            .setContentIntent(createOpenMainActivityIntent())
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .addAction(
+                0,
+                if (isPaused) "Resume" else "Pause",
+                createServiceActionIntent(requestCode = 1, action = ACTION_TOGGLE_PAUSE)
+            )
+            .addAction(
+                0,
+                "Stop",
+                createServiceActionIntent(requestCode = 2, action = ACTION_STOP)
+            )
+            .build()
+
+    override fun onDestroy() {
+        unregisterScreenOffReceiver()
+        if (isSessionActive.get()) {
+            stopRecordingAndShutdown()
+        }
+        super.onDestroy()
+    }
+}

@@ -1,0 +1,79 @@
+<resources>
+    <string name="app_name">FrameLite</string>
+    <string name="notification_channel_name">Screen Recording</string>
+
+    <string name="status_ready">Ready • %1$s • %2$s • %3$s</string>
+    <string name="status_ready_with_countdown">Ready • %1$s • %2$s • %3$s • %4$ds delay</string>
+    <string name="status_countdown">Starting in %1$ds…</string>
+    <string name="status_recording">Recording (%1$s) • Low-RAM Active</string>
+    <string name="status_paused">Paused (%1$s)</string>
+    <string name="status_stopping">Finalizing MP4…</string>
+    <string name="status_error">Error: %1$s</string>
+
+    <string name="quality_section_title">Video Quality (16px Aligned)</string>
+    <string name="preset_1080p60">1080p • 60 FPS (12 Mbps)</string>
+    <string name="preset_720p60">720p • 60 FPS (8 Mbps)</string>
+    <string name="preset_720p30">720p • 30 FPS • Battery Saver (5 Mbps)</string>
+
+    <string name="bitrate_section_title">Video Bitrate</string>
+    <string name="bitrate_auto">Auto</string>
+    <string name="bitrate_5_mbps">5 Mbps</string>
+    <string name="bitrate_8_mbps">8 Mbps</string>
+    <string name="bitrate_12_mbps">12 Mbps</string>
+    <string name="bitrate_16_mbps">16 Mbps</string>
+    <string name="bitrate_20_mbps">20 Mbps</string>
+    <string name="bitrate_mbps_format">%1$d Mbps</string>
+
+    <string name="countdown_section_title">Start Countdown</string>
+    <string name="countdown_off">Off</string>
+    <string name="countdown_3s">3s</string>
+    <string name="countdown_5s">5s</string>
+    <string name="countdown_10s">10s</string>
+
+    <string name="codec_section_title">Video Codec</string>
+    <string name="codec_avc">H.264 AVC (Default • Best Compatibility)</string>
+    <string name="codec_hevc">H.265 HEVC (Higher Efficiency)</string>
+    <string name="codec_avc_short">H.264 AVC</string>
+    <string name="codec_hevc_short">H.265 HEVC</string>
+
+    <string name="audio_section_title">Audio Source (Zero-Alloc PCM Mixer)</string>
+    <string name="audio_dual">Internal Audio + Microphone (AEC)</string>
+    <string name="audio_internal">Internal System Audio Only</string>
+    <string name="audio_mic">Microphone Only</string>
+    <string name="audio_none">Mute (Video Only)</string>
+
+    <string name="floating_controls_title">Floating Control Bubble</string>
+    <string name="overlay_status_granted">Overlay permission granted — bubble will show while recording.</string>
+    <string name="overlay_status_missing">Overlay permission required to show bubble over other apps.</string>
+    <string name="overlay_status_disabled">Floating control bubble disabled for this recording.</string>
+
+    <string name="btn_grant_overlay">Grant Floating Bubble Permission</string>
+    <string name="btn_overlay_granted">Floating Bubble Permission Granted</string>
+    <string name="btn_start_recording">Start Recording</string>
+    <string name="btn_cancel_countdown">Cancel Countdown</string>
+    <string name="btn_stop_recording">Stop Recording</string>
+    <string name="btn_stopping">Finalizing MP4…</string>
+    <string name="btn_retry_recording">Retry Recording</string>
+
+    <string name="recordings_section_title">Saved Recordings (Movies/FrameLite)</string>
+    <string name="recordings_empty">No saved recordings yet in Movies/FrameLite.</string>
+    <string name="recordings_action_play">Play</string>
+    <string name="recordings_action_share">Share</string>
+    <string name="recordings_action_delete">Delete</string>
+    <string name="dialog_delete_title">Delete Recording?</string>
+    <string name="dialog_delete_message">Permanently delete %1$s from Movies/FrameLite?</string>
+    <string name="dialog_cancel">Cancel</string>
+    <string name="chooser_share_video">Share Recording</string>
+
+    <string name="toast_audio_permission_denied">Audio capture permission denied; continuing with video-only (muted) recording.</string>
+    <string name="toast_notifications_permission_denied">Notification permission denied; status-bar controls may not appear.</string>
+    <string name="toast_overlay_already_granted">Floating overlay permission is already granted.</string>
+    <string name="toast_overlay_settings_unavailable">Unable to open overlay permission settings on this device.</string>
+    <string name="toast_capture_cancelled">Screen capture consent cancelled.</string>
+    <string name="toast_capture_unavailable">Screen capture consent is unavailable on this device.</string>
+    <string name="toast_no_video_player">No video player app found to open this recording.</string>
+    <string name="toast_no_share_target">No app available to share this recording.</string>
+    <string name="toast_recording_deleted">Deleted %1$s</string>
+    <string name="toast_recording_delete_cancelled">Delete cancelled.</string>
+    <string name="toast_recording_delete_failed">Unable to delete recording.</string>
+</resources>

@@ -1,0 +1,128 @@
+package com.framelite.recorder.model
+
+import java.io.Serializable
+
+enum class AudioCaptureMode : Serializable {
+    NONE,
+    INTERNAL_ONLY,
+    MIC_ONLY,
+    INTERNAL_AND_MIC
+}
+
+enum class QualityPreset(
+    val label: String,
+    val shortEdgeTarget: Int,
+    val fps: Int,
+    val videoBitrateBps: Int
+) : Serializable {
+    P1080_60("1080p 60 FPS", 1080, 60, 12_000_000),
+    P720_60("720p 60 FPS", 720, 60, 8_000_000),
+    P720_30("720p 30 FPS (Battery Saver)", 720, 30, 5_000_000)
+}
+
+enum class VideoBitrateOption(
+    val label: String,
+    val bitrateBps: Int?
+) : Serializable {
+    AUTO("Auto (Preset)", null),
+    MBPS_5("5 Mbps", 5_000_000),
+    MBPS_8("8 Mbps", 8_000_000),
+    MBPS_12("12 Mbps", 12_000_000),
+    MBPS_16("16 Mbps", 16_000_000),
+    MBPS_20("20 Mbps", 20_000_000);
+
+    fun resolveBitrateBps(preset: QualityPreset): Int = bitrateBps ?: preset.videoBitrateBps
+}
+
+data class RecordingConfig(
+    val rawWidth: Int,
+    val rawHeight: Int,
+    val densityDpi: Int,
+    val fps: Int = 60,
+    val videoBitrateBps: Int = 12_000_000, // 12 Mbps for crisp 1080p60
+    val useHevc: Boolean = false,
+    val audioMode: AudioCaptureMode = AudioCaptureMode.INTERNAL_AND_MIC,
+    val audioSampleRate: Int = 48_000,
+    val audioBitrateBps: Int = 128_000,
+    val showFloatingControls: Boolean = true,
+    val countdownSeconds: Int = 0
+) : Serializable {
+
+    /**
+     * Hardware video encoders (H.264/HEVC) operate on 16x16 macroblocks.
+     * Aligning dimensions to multiples of 16 avoids hidden encoder stride/padding
+     * buffer allocations and green border corruption on certain SoCs.
+     */
+    val alignedWidth: Int
+        get() = (rawWidth and 15.inv()).coerceAtLeast(16)
+
+    val alignedHeight: Int
+        get() = (rawHeight and 15.inv()).coerceAtLeast(16)
+
+    val hasAudio: Boolean
+        get() = audioMode != AudioCaptureMode.NONE
+
+    val usesMicrophone: Boolean
+        get() = audioMode == AudioCaptureMode.MIC_ONLY || audioMode == AudioCaptureMode.INTERNAL_AND_MIC
+
+    val usesInternalAudio: Boolean
+        get() = audioMode == AudioCaptureMode.INTERNAL_ONLY || audioMode == AudioCaptureMode.INTERNAL_AND_MIC
+
+    companion object {
+        private const val serialVersionUID: Long = 1L
+
+        fun createScaled1080p60(
+            screenWidth: Int,
+            screenHeight: Int,
+            densityDpi: Int,
+            audioMode: AudioCaptureMode = AudioCaptureMode.INTERNAL_AND_MIC
+        ): RecordingConfig = createForPreset(
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            densityDpi = densityDpi,
+            preset = QualityPreset.P1080_60,
+            audioMode = audioMode
+        )
+
+        fun createForPreset(
+            screenWidth: Int,
+            screenHeight: Int,
+            densityDpi: Int,
+            preset: QualityPreset,
+            useHevc: Boolean = false,
+            audioMode: AudioCaptureMode = AudioCaptureMode.INTERNAL_AND_MIC,
+            showFloatingControls: Boolean = true,
+            videoBitrateBps: Int = preset.videoBitrateBps,
+            countdownSeconds: Int = 0
+        ): RecordingConfig {
+            val safeWidth = screenWidth.coerceAtLeast(16)
+            val safeHeight = screenHeight.coerceAtLeast(16)
+            val safeDpi = densityDpi.coerceAtLeast(1)
+            val safeBitrateBps = videoBitrateBps.coerceAtLeast(1_000_000)
+            val safeCountdownSeconds = countdownSeconds.coerceAtLeast(0)
+            val shortEdge = minOf(safeWidth, safeHeight)
+            val (targetW, targetH) = if (shortEdge > preset.shortEdgeTarget) {
+                val scaledW = ((safeWidth.toLong() * preset.shortEdgeTarget) / shortEdge)
+                    .toInt()
+                    .coerceAtLeast(16)
+                val scaledH = ((safeHeight.toLong() * preset.shortEdgeTarget) / shortEdge)
+                    .toInt()
+                    .coerceAtLeast(16)
+                scaledW to scaledH
+            } else {
+                safeWidth to safeHeight
+            }
+            return RecordingConfig(
+                rawWidth = targetW,
+                rawHeight = targetH,
+                densityDpi = safeDpi,
+                fps = preset.fps,
+                videoBitrateBps = safeBitrateBps,
+                useHevc = useHevc,
+                audioMode = audioMode,
+                showFloatingControls = showFloatingControls,
+                countdownSeconds = safeCountdownSeconds
+            )
+        }
+    }
+}

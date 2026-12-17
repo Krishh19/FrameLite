@@ -1,0 +1,262 @@
+package com.framelite.recorder.engine
+
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.os.Build
+import android.os.Bundle
+import android.util.Log
+import android.view.Surface
+import com.framelite.recorder.model.RecordingConfig
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Zero-copy hardware video encoder.
+ * VirtualDisplay renders directly into [inputSurface] (GPU gralloc buffers).
+ * A single dedicated drain thread streams compressed packets straight to [MuxerSyncController].
+ */
+class VideoEncoderEngine(
+    private val config: RecordingConfig,
+    private val muxerSync: MuxerSyncController,
+    private val onError: (String) -> Unit
+) {
+    companion object {
+        private const val TAG = "VideoEncoderEngine"
+        private const val DEQUEUE_TIMEOUT_US = 10_000L
+        private const val EOS_DRAIN_TIMEOUT_NS = 1_000_000_000L
+        private const val MAX_CODEC_LATENCY_US = 2_000_000L
+        private const val MIN_CODEC_SKEW_US = -50_000L
+    }
+
+    @Volatile
+    private var encoder: MediaCodec? = null
+
+    @Volatile
+    var inputSurface: Surface? = null
+        private set
+
+    var activeMimeType: String = MediaFormat.MIMETYPE_VIDEO_AVC
+        private set
+
+    private val isRunning = AtomicBoolean(false)
+    private val isStopping = AtomicBoolean(false)
+    private var drainThread: Thread? = null
+
+    fun prepareAndStart(): Surface {
+        val (codec, surface) = createEncoderWithFallback()
+        encoder = codec
+        inputSurface = surface
+        isStopping.set(false)
+        isRunning.set(true)
+
+        drainThread = Thread(::drainLoop, "FrameLite-VideoDrain").apply {
+            priority = Thread.MAX_PRIORITY
+            start()
+        }
+
+        return surface
+    }
+
+    /**
+     * Requests an immediate IDR keyframe from the running encoder.
+     * Typically invoked by ScreenRecordService when resuming after pause.
+     */
+    fun requestSyncFrame() {
+        if (!isRunning.get() || isStopping.get()) return
+        val codec = encoder ?: return
+        try {
+            val params = Bundle(1).apply {
+                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+            }
+            codec.setParameters(params)
+        } catch (e: Exception) {
+            Log.w(TAG, "requestSyncFrame ignored: ${e.message}")
+        }
+    }
+
+    private fun createEncoderWithFallback(): Pair<MediaCodec, Surface> {
+        if (config.useHevc) {
+            if (hasHardwareEncoder(MediaFormat.MIMETYPE_VIDEO_HEVC)) {
+                try {
+                    return createConfiguredEncoder(MediaFormat.MIMETYPE_VIDEO_HEVC)
+                } catch (e: Exception) {
+                    Log.w(
+                        TAG,
+                        "HEVC encoder configuration failed; falling back to AVC (${e.message})"
+                    )
+                }
+            } else {
+                Log.w(TAG, "No hardware HEVC encoder found; falling back to AVC")
+            }
+        }
+        return createConfiguredEncoder(MediaFormat.MIMETYPE_VIDEO_AVC)
+    }
+
+    private fun hasHardwareEncoder(mimeType: String): Boolean {
+        val codecInfos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        for (info in codecInfos) {
+            if (!info.isEncoder) continue
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !info.isHardwareAccelerated) {
+                continue
+            }
+            for (type in info.supportedTypes) {
+                if (type.equals(mimeType, ignoreCase = true)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun createConfiguredEncoder(targetMimeType: String): Pair<MediaCodec, Surface> {
+        val safeFps = config.fps.coerceAtLeast(1)
+        val format = MediaFormat.createVideoFormat(
+            targetMimeType,
+            config.alignedWidth,
+            config.alignedHeight
+        ).apply {
+            setInteger(
+                MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+            )
+            setInteger(MediaFormat.KEY_BIT_RATE, config.videoBitrateBps)
+            setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
+            setInteger(MediaFormat.KEY_CAPTURE_RATE, safeFps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+
+            // Minimize internal encoder frame queue to keep RAM flat (API 30+)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setInteger(MediaFormat.KEY_LATENCY, 0)
+            }
+
+            // Repeat last frame every 16.66ms (at 60fps) if UI is static so output stays true CFR
+            val frameIntervalUs = 1_000_000L / safeFps
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, frameIntervalUs)
+        }
+
+        var codec: MediaCodec? = null
+        var surface: Surface? = null
+        try {
+            codec = MediaCodec.createEncoderByType(targetMimeType)
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            surface = codec.createInputSurface()
+            codec.start()
+            activeMimeType = targetMimeType
+            return codec to surface
+        } catch (e: Exception) {
+            try {
+                surface?.release()
+            } catch (_: Exception) { }
+            try {
+                codec?.release()
+            } catch (_: Exception) { }
+            throw e
+        }
+    }
+
+    private fun drainLoop() {
+        val codec = encoder ?: return
+        val bufferInfo = MediaCodec.BufferInfo()
+        var lastPtsUs = -1L
+        var eosDeadlineNs = 0L
+
+        try {
+            while (isRunning.get()) {
+                if (isStopping.get()) {
+                    if (eosDeadlineNs == 0L) {
+                        eosDeadlineNs = System.nanoTime() + EOS_DRAIN_TIMEOUT_NS
+                    } else if (System.nanoTime() >= eosDeadlineNs) {
+                        Log.w(TAG, "Video EOS drain timed out; stopping drain loop")
+                        break
+                    }
+                }
+
+                val outputIndex = codec.dequeueOutputBuffer(bufferInfo, DEQUEUE_TIMEOUT_US)
+                when {
+                    outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
+                    outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        muxerSync.addVideoTrack(codec.outputFormat)
+                    }
+                    outputIndex >= 0 -> {
+                        val encodedData = codec.getOutputBuffer(outputIndex)
+                        if (encodedData != null && bufferInfo.size > 0) {
+                            val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                            if (!isConfig && !muxerSync.isPaused) {
+                                encodedData.position(bufferInfo.offset)
+                                encodedData.limit(bufferInfo.offset + bufferInfo.size)
+
+                                val nowUs = System.nanoTime() / 1_000L
+                                val rawPtsUs = bufferInfo.presentationTimeUs
+                                val deltaUs = nowUs - rawPtsUs
+                                val captureUs = if (
+                                    rawPtsUs > 0L &&
+                                    deltaUs >= MIN_CODEC_SKEW_US &&
+                                    deltaUs <= MAX_CODEC_LATENCY_US
+                                ) {
+                                    rawPtsUs
+                                } else {
+                                    nowUs
+                                }
+
+                                var normalizedPts = muxerSync.normalizePtsUs(captureUs)
+                                if (lastPtsUs >= 0L && normalizedPts <= lastPtsUs) {
+                                    normalizedPts = lastPtsUs + 1L
+                                }
+                                bufferInfo.presentationTimeUs = normalizedPts
+
+                                if (muxerSync.writeVideoSample(encodedData, bufferInfo)) {
+                                    lastPtsUs = normalizedPts
+                                }
+                            }
+                        }
+                        codec.releaseOutputBuffer(outputIndex, false)
+
+                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            break
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            if (isRunning.get() && !isStopping.get()) {
+                Log.e(TAG, "Video encoder drain error", e)
+                onError("Video encoding failed: ${e.message}")
+            }
+        }
+    }
+
+    fun stopAndRelease() {
+        if (!isStopping.compareAndSet(false, true)) return
+        try {
+            encoder?.signalEndOfInputStream()
+        } catch (e: Exception) {
+            Log.w(TAG, "signalEndOfInputStream ignored: ${e.message}")
+        }
+
+        try {
+            drainThread?.join(1_500L)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        isRunning.set(false)
+        drainThread = null
+
+        try {
+            encoder?.stop()
+        } catch (e: Exception) {
+            Log.w(TAG, "MediaCodec stop warning: ${e.message}")
+        }
+        try {
+            encoder?.release()
+        } catch (e: Exception) {
+            Log.w(TAG, "MediaCodec release warning: ${e.message}")
+        }
+        encoder = null
+
+        try {
+            inputSurface?.release()
+        } catch (_: Exception) { }
+        inputSurface = null
+    }
+}
