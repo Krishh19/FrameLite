@@ -8,6 +8,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.FileDescriptor
 
 class VideoEncoderPolicyTest {
 
@@ -65,5 +66,80 @@ class VideoEncoderPolicyTest {
         )
         assertEquals(12_000_000, manualHevcConfig.resolveEncoderBitrateBps(isHevcActive = true))
         assertEquals(12_000_000, manualHevcConfig.resolveEncoderBitrateBps(isHevcActive = false))
+    }
+
+    @Test
+    fun `resolveCaptureTimestampUs accepts valid codec PTS within skew and latency bounds`() {
+        val nowUs = 10_000_000L
+
+        // Normal codec frame 16.6ms behind wall-clock uses hardware PTS
+        assertEquals(
+            nowUs - 16_666L,
+            VideoEncoderEngine.resolveCaptureTimestampUs(rawPtsUs = nowUs - 16_666L, nowUs = nowUs)
+        )
+
+        // Exact boundaries: MIN_CODEC_SKEW_US (-50ms) and MAX_CODEC_LATENCY_US (+2s)
+        assertEquals(
+            nowUs - VideoEncoderEngine.MIN_CODEC_SKEW_US,
+            VideoEncoderEngine.resolveCaptureTimestampUs(
+                rawPtsUs = nowUs - VideoEncoderEngine.MIN_CODEC_SKEW_US,
+                nowUs = nowUs
+            )
+        )
+        assertEquals(
+            nowUs - VideoEncoderEngine.MAX_CODEC_LATENCY_US,
+            VideoEncoderEngine.resolveCaptureTimestampUs(
+                rawPtsUs = nowUs - VideoEncoderEngine.MAX_CODEC_LATENCY_US,
+                nowUs = nowUs
+            )
+        )
+
+        // Out-of-bounds skew, stale >2s frame, or non-positive PTS falls back to nowUs
+        assertEquals(
+            nowUs,
+            VideoEncoderEngine.resolveCaptureTimestampUs(
+                rawPtsUs = nowUs - VideoEncoderEngine.MIN_CODEC_SKEW_US + 1L,
+                nowUs = nowUs
+            )
+        )
+        assertEquals(
+            nowUs,
+            VideoEncoderEngine.resolveCaptureTimestampUs(
+                rawPtsUs = nowUs - VideoEncoderEngine.MAX_CODEC_LATENCY_US - 1L,
+                nowUs = nowUs
+            )
+        )
+        assertEquals(nowUs, VideoEncoderEngine.resolveCaptureTimestampUs(rawPtsUs = 0L, nowUs = nowUs))
+        assertEquals(nowUs, VideoEncoderEngine.resolveCaptureTimestampUs(rawPtsUs = -500L, nowUs = nowUs))
+    }
+
+    @Test
+    fun `clampMonotonicPtsUs guarantees strictly increasing video PTS`() {
+        assertEquals(0L, VideoEncoderEngine.clampMonotonicPtsUs(normalizedPtsUs = 0L, lastPtsUs = -1L))
+        assertEquals(16_666L, VideoEncoderEngine.clampMonotonicPtsUs(normalizedPtsUs = 16_666L, lastPtsUs = 0L))
+        assertEquals(16_667L, VideoEncoderEngine.clampMonotonicPtsUs(normalizedPtsUs = 16_666L, lastPtsUs = 16_666L))
+        assertEquals(16_667L, VideoEncoderEngine.clampMonotonicPtsUs(normalizedPtsUs = 12_000L, lastPtsUs = 16_666L))
+    }
+
+    @Test
+    fun `unstarted engine control and stop calls are safe idempotent no-ops`() {
+        val config = RecordingConfig.createForPreset(
+            screenWidth = 1080,
+            screenHeight = 2400,
+            densityDpi = 420,
+            preset = QualityPreset.P1080_60
+        )
+        val sync = MuxerSyncController(FileDescriptor(), expectAudioTrack = false)
+        var reportedError: String? = null
+        val engine = VideoEncoderEngine(config, sync) { err -> reportedError = err }
+
+        assertEquals(config.videoBitrateBps, engine.activeInitialBitrateBps)
+        engine.requestSyncFrame()
+        engine.updateBitrate(8_000_000)
+        engine.stopAndRelease()
+        engine.stopAndRelease()
+
+        assertEquals(null, reportedError)
+        sync.stopAndRelease()
     }
 }
