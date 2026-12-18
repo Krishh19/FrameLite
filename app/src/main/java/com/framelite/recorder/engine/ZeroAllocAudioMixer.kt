@@ -13,6 +13,7 @@ import android.media.projection.MediaProjection
 import android.util.Log
 import com.framelite.recorder.model.AudioCaptureMode
 import com.framelite.recorder.model.RecordingConfig
+import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
@@ -242,6 +243,29 @@ internal class SilentChunkPacer {
 }
 
 /**
+ * Pre-allocated zero-allocation descriptor identifying the active PCM output buffer
+ * and sample counts for the current audio chunk.
+ */
+internal class ActivePcmChunk {
+    var buffer: ShortArray = EMPTY_SHORT_ARRAY
+        private set
+    var sampleCount: Int = 0
+        private set
+    var validSampleCount: Int = 0
+        private set
+
+    fun set(buffer: ShortArray, sampleCount: Int, validSampleCount: Int = sampleCount) {
+        this.buffer = buffer
+        this.sampleCount = sampleCount
+        this.validSampleCount = validSampleCount
+    }
+
+    private companion object {
+        val EMPTY_SHORT_ARRAY = ShortArray(0)
+    }
+}
+
+/**
  * Zero-allocation PCM audio capture & fixed-point mixer.
  * - Pre-allocates four small ShortArray buffers (~8 KB total) for the entire session.
  * - Uses blocking read on Mic as the master sample clock (with bounded route-switch recovery
@@ -267,9 +291,9 @@ class ZeroAllocAudioMixer(
         private const val TAG = "ZeroAllocAudioMixer"
         const val SAMPLES_PER_CHUNK = 1024 // ~21.3 ms at 48 kHz
         const val GAIN_Q8 = 204 // 204 / 256 ≈ 0.80x headroom to prevent sum clipping
+        const val UNITY_GAIN_Q8 = 256 // Exact 1.0x Q8 unity gain (zero-shift bypass)
         const val SILENT_INTERNAL_CHUNK_THRESHOLD = 235 // ~5.0 s at 1024 samples / 48 kHz
         private const val MAX_GAIN_Q8 = 384
-        private const val UNITY_GAIN_Q8 = 256
         private const val TIMEOUT_US = 5_000L
         private const val EOS_DRAIN_TIMEOUT_NS = 500_000_000L
         private const val MAX_MIC_REINIT_RETRIES = 2
@@ -284,6 +308,164 @@ class ZeroAllocAudioMixer(
                 if (samples[i].toInt() != 0) return false
             }
             return true
+        }
+
+        internal fun zeroFillRange(buffer: ShortArray, startInclusive: Int, endExclusive: Int) {
+            val start = startInclusive.coerceIn(0, buffer.size)
+            val end = endExclusive.coerceIn(start, buffer.size)
+            for (i in start until end) {
+                buffer[i] = 0
+            }
+        }
+
+        /**
+         * Pure Q8 fixed-point single-source PCM scaling with [-32768, 32767] saturation clamping.
+         * Produces bit-exact output matching [mixQ8InPlace] with a single active source while
+         * avoiding secondary-buffer reads. Performs zero heap allocations.
+         */
+        fun scaleQ8InPlace(
+            src: ShortArray,
+            count: Int,
+            out: ShortArray,
+            gainQ8: Int = GAIN_Q8
+        ): Int {
+            val safeCount = count.coerceIn(0, minOf(src.size, out.size))
+            if (gainQ8 == UNITY_GAIN_Q8) {
+                if (src !== out) {
+                    System.arraycopy(src, 0, out, 0, safeCount)
+                }
+                return safeCount
+            }
+            if (gainQ8 == 0) {
+                zeroFillRange(out, 0, safeCount)
+                return safeCount
+            }
+            for (i in 0 until safeCount) {
+                val scaled = (src[i].toInt() * gainQ8) shr 8
+                out[i] = scaled.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            }
+            return safeCount
+        }
+
+        /**
+         * Scales [validCount] samples from [src] into [out] using [gainQ8] and zero-pads any
+         * trailing samples up to [totalCount] so 48 kHz chunk pacing remains bit-exact with
+         * [mixQ8InPlace] when a non-blocking secondary read returns fewer samples than [totalCount].
+         */
+        internal fun scaleSingleSourceWithZeroTail(
+            src: ShortArray,
+            validCount: Int,
+            totalCount: Int,
+            out: ShortArray,
+            gainQ8: Int
+        ): Int {
+            val safeTotal = totalCount.coerceIn(0, out.size)
+            if (gainQ8 == 0) {
+                zeroFillRange(out, 0, safeTotal)
+                return safeTotal
+            }
+            val safeValid = validCount.coerceIn(0, minOf(safeTotal, src.size))
+            scaleQ8InPlace(src = src, count = safeValid, out = out, gainQ8 = gainQ8)
+            zeroFillRange(out, safeValid, safeTotal)
+            return safeTotal
+        }
+
+        /**
+         * Resolves an `INTERNAL_AND_MIC` capture chunk using single-source fast-paths when one
+         * channel has zero effective gain:
+         * - Primary muted/inactive + `secondaryGainQ8 == UNITY_GAIN_Q8`: selects [secondary]
+         *   directly without touching [mixOut] or invoking [mixQ8InPlace].
+         * - Primary muted/inactive + `secondaryGainQ8 != UNITY_GAIN_Q8`: scales only [secondary]
+         *   into [mixOut] via [scaleSingleSourceWithZeroTail] without reading [primary].
+         * - Secondary gain 0 + active primary: mirrors the symmetric primary-only fast-path.
+         * - Otherwise runs dual-source [mixQ8InPlace].
+         */
+        internal fun resolveDualSourceChunk(
+            primary: ShortArray,
+            primaryCount: Int,
+            secondary: ShortArray,
+            secondaryCount: Int,
+            mixOut: ShortArray,
+            primaryGainQ8: Int,
+            secondaryGainQ8: Int,
+            outSelection: ActivePcmChunk
+        ): Int {
+            val count = primaryCount.coerceIn(0, minOf(primary.size, mixOut.size))
+            if (count == 0) {
+                outSelection.set(mixOut, 0, 0)
+                return 0
+            }
+            val secCount = secondaryCount.coerceIn(0, minOf(count, secondary.size))
+
+            return when {
+                primaryGainQ8 == 0 -> {
+                    if (secondaryGainQ8 == UNITY_GAIN_Q8) {
+                        outSelection.set(secondary, count, secCount)
+                    } else {
+                        scaleSingleSourceWithZeroTail(
+                            src = secondary,
+                            validCount = secCount,
+                            totalCount = count,
+                            out = mixOut,
+                            gainQ8 = secondaryGainQ8
+                        )
+                        outSelection.set(mixOut, count, count)
+                    }
+                    count
+                }
+                secondaryGainQ8 == 0 -> {
+                    if (primaryGainQ8 == UNITY_GAIN_Q8) {
+                        outSelection.set(primary, count, count)
+                    } else {
+                        scaleQ8InPlace(
+                            src = primary,
+                            count = count,
+                            out = mixOut,
+                            gainQ8 = primaryGainQ8
+                        )
+                        outSelection.set(mixOut, count, count)
+                    }
+                    count
+                }
+                else -> {
+                    val mixed = mixQ8InPlace(
+                        primary = primary,
+                        primaryCount = count,
+                        secondary = secondary,
+                        secondaryCount = secCount,
+                        out = mixOut,
+                        primaryGainQ8 = primaryGainQ8,
+                        secondaryGainQ8 = secondaryGainQ8
+                    )
+                    outSelection.set(mixOut, mixed, mixed)
+                    mixed
+                }
+            }
+        }
+
+        /**
+         * Writes [sampleCount] little-endian 16-bit PCM samples into [dest] with zero heap
+         * allocations (never calling `.asShortBuffer()`). Copies up to [validSampleCount] samples
+         * from [sourceBuf] and zero-pads any remaining tail up to [sampleCount].
+         */
+        internal fun writePcmLittleEndian(
+            dest: ByteBuffer,
+            sourceBuf: ShortArray,
+            sampleCount: Int,
+            validSampleCount: Int = sampleCount
+        ): Int {
+            dest.clear()
+            dest.order(ByteOrder.LITTLE_ENDIAN)
+            val maxCapacitySamples = (dest.capacity() / 2).coerceAtLeast(0)
+            val count = sampleCount.coerceIn(0, maxCapacitySamples)
+            val directCount = validSampleCount.coerceIn(0, minOf(count, sourceBuf.size))
+            for (i in 0 until directCount) {
+                dest.putShort(sourceBuf[i])
+            }
+            for (i in directCount until count) {
+                dest.putShort(0)
+            }
+            return count
         }
 
         /**
@@ -336,6 +518,7 @@ class ZeroAllocAudioMixer(
     private val secondaryBuf = ShortArray(SAMPLES_PER_CHUNK)
     private val mixBuf = ShortArray(SAMPLES_PER_CHUNK)
     private val silentBuf = ShortArray(SAMPLES_PER_CHUNK)
+    private val activeChunk = ActivePcmChunk()
 
     private val paceLock = ReentrantLock()
     private val paceCondition = paceLock.newCondition()
@@ -483,7 +666,13 @@ class ZeroAllocAudioMixer(
                     val captureEndClockUs = muxerSync.currentNormalizedPtsUs()
                     when (ptsTracker.evaluateChunk(samplesRead, captureEndClockUs)) {
                         DriftCorrection.NONE -> {
-                            feedEncoder(codec, mixBuf, samplesRead, ptsTracker.pendingPtsUs)
+                            feedEncoder(
+                                codec = codec,
+                                sourceBuf = activeChunk.buffer,
+                                sampleCount = activeChunk.sampleCount,
+                                ptsUs = ptsTracker.pendingPtsUs,
+                                validSampleCount = activeChunk.validSampleCount
+                            )
                         }
                         DriftCorrection.INSERT_SILENT_CHUNK -> {
                             val silentPtsUs = ptsTracker.pendingPtsUs
@@ -493,9 +682,21 @@ class ZeroAllocAudioMixer(
                                     samplesRead,
                                     captureEndClockUs
                                 )
-                                feedEncoder(codec, mixBuf, samplesRead, currentPtsUs)
+                                feedEncoder(
+                                    codec = codec,
+                                    sourceBuf = activeChunk.buffer,
+                                    sampleCount = activeChunk.sampleCount,
+                                    ptsUs = currentPtsUs,
+                                    validSampleCount = activeChunk.validSampleCount
+                                )
                             } else {
-                                feedEncoder(codec, mixBuf, samplesRead, silentPtsUs)
+                                feedEncoder(
+                                    codec = codec,
+                                    sourceBuf = activeChunk.buffer,
+                                    sampleCount = activeChunk.sampleCount,
+                                    ptsUs = silentPtsUs,
+                                    validSampleCount = activeChunk.validSampleCount
+                                )
                             }
                         }
                         DriftCorrection.DROP_CURRENT_CHUNK -> {
@@ -609,22 +810,24 @@ class ZeroAllocAudioMixer(
             AudioCaptureMode.MIC_ONLY -> {
                 val read = captureMicOrSilentFallback(mixBuf)
                 if (read <= 0) return 0
-                if (micFallbackActive || micMuted) {
+                val isMuted = micMuted
+                if (micFallbackActive || isMuted) {
                     if (!micFallbackActive) {
                         zeroFillChunk(mixBuf, read)
                     }
+                    activeChunk.set(mixBuf, read)
                     read
                 } else if (micGainQ8 != UNITY_GAIN_Q8) {
-                    mixQ8InPlace(
-                        primary = mixBuf,
-                        primaryCount = read,
-                        secondary = mixBuf,
-                        secondaryCount = 0,
+                    val scaled = scaleQ8InPlace(
+                        src = mixBuf,
+                        count = read,
                         out = mixBuf,
-                        primaryGainQ8 = micGainQ8,
-                        secondaryGainQ8 = 0
+                        gainQ8 = micGainQ8
                     )
+                    activeChunk.set(mixBuf, scaled)
+                    scaled
                 } else {
+                    activeChunk.set(mixBuf, read)
                     read
                 }
             }
@@ -635,17 +838,18 @@ class ZeroAllocAudioMixer(
                         notifyInternalAudioPossiblyBlocked()
                     }
                 }
-                if (read > 0 && internalGainQ8 != UNITY_GAIN_Q8) {
-                    mixQ8InPlace(
-                        primary = mixBuf,
-                        primaryCount = read,
-                        secondary = mixBuf,
-                        secondaryCount = 0,
+                if (read <= 0) return 0
+                if (internalGainQ8 != UNITY_GAIN_Q8) {
+                    val scaled = scaleQ8InPlace(
+                        src = mixBuf,
+                        count = read,
                         out = mixBuf,
-                        primaryGainQ8 = internalGainQ8,
-                        secondaryGainQ8 = 0
+                        gainQ8 = internalGainQ8
                     )
+                    activeChunk.set(mixBuf, scaled)
+                    scaled
                 } else {
+                    activeChunk.set(mixBuf, read)
                     read
                 }
             }
@@ -658,7 +862,7 @@ class ZeroAllocAudioMixer(
 
                 // 2. Non-blocking read on Internal audio prevents deadlock when system is silent
                 val sysRead = internal.read(secondaryBuf, 0, micRead, AudioRecord.READ_NON_BLOCKING)
-                    .coerceAtLeast(0)
+                    .coerceIn(0, micRead)
 
                 // 3. Check raw internal samples before gain scaling/mixing (only when not paused)
                 if (isRunning.get() && !isStopping.get()) {
@@ -667,15 +871,17 @@ class ZeroAllocAudioMixer(
                     }
                 }
 
-                // 4. In-place Q8 Int32 mixing with saturation clamping (0 heap allocations)
-                mixQ8InPlace(
+                // 4. Single-source fast-path or dual-source Q8 Int32 mixing (0 heap allocations)
+                val effectiveMicGainQ8 = if (micMuted || micFallbackActive) 0 else micGainQ8
+                resolveDualSourceChunk(
                     primary = primaryBuf,
                     primaryCount = micRead,
                     secondary = secondaryBuf,
                     secondaryCount = sysRead,
-                    out = mixBuf,
-                    primaryGainQ8 = if (micMuted || micFallbackActive) 0 else micGainQ8,
-                    secondaryGainQ8 = internalGainQ8
+                    mixOut = mixBuf,
+                    primaryGainQ8 = effectiveMicGainQ8,
+                    secondaryGainQ8 = internalGainQ8,
+                    outSelection = activeChunk
                 )
             }
         }
@@ -830,10 +1036,7 @@ class ZeroAllocAudioMixer(
     }
 
     private fun zeroFillChunk(buffer: ShortArray, sampleCount: Int) {
-        val count = sampleCount.coerceIn(0, buffer.size)
-        for (i in 0 until count) {
-            buffer[i] = 0
-        }
+        zeroFillRange(buffer, 0, sampleCount)
     }
 
     private fun notifyInternalAudioPossiblyBlocked() {
@@ -877,17 +1080,13 @@ class ZeroAllocAudioMixer(
         codec: MediaCodec,
         sourceBuf: ShortArray,
         sampleCount: Int,
-        ptsUs: Long
+        ptsUs: Long,
+        validSampleCount: Int = sampleCount
     ): Boolean {
         val inputIndex = codec.dequeueInputBuffer(TIMEOUT_US)
         if (inputIndex >= 0) {
             val inputBuffer = codec.getInputBuffer(inputIndex) ?: return false
-            inputBuffer.clear()
-            inputBuffer.order(ByteOrder.LITTLE_ENDIAN)
-            val count = minOf(sampleCount, sourceBuf.size, inputBuffer.capacity() / 2)
-            for (i in 0 until count) {
-                inputBuffer.putShort(sourceBuf[i])
-            }
+            val count = writePcmLittleEndian(inputBuffer, sourceBuf, sampleCount, validSampleCount)
             codec.queueInputBuffer(inputIndex, 0, count * 2, ptsUs, 0)
             ptsTracker.commitSamples(count, ptsUs)
             return true
