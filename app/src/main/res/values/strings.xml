@@ -92,6 +92,7 @@
     <string name="chooser_share_video">Share Recording</string>
 
     <string name="toast_audio_permission_denied">Audio capture permission denied; continuing with video-only (muted) recording.</string>
+    <string name="toast_internal_audio_blocked">App may be blocking internal audio capture.</string>
     <string name="toast_notifications_permission_denied">Notification permission denied; status-bar controls may not appear.</string>
     <string name="toast_overlay_already_granted">Floating overlay permission is already granted.</string>
     <string name="toast_overlay_settings_unavailable">Unable to open overlay permission settings on this device.</string>

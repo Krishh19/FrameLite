@@ -1,6 +1,7 @@
 package com.framelite.recorder.service
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
@@ -16,6 +17,9 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
@@ -31,7 +35,11 @@ import android.os.StatFs
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.Settings
+import android.util.DisplayMetrics
 import android.util.Log
+import android.view.Display
+import android.view.Surface
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -40,9 +48,11 @@ import com.framelite.recorder.R
 import com.framelite.recorder.engine.MuxerSyncController
 import com.framelite.recorder.engine.VideoEncoderEngine
 import com.framelite.recorder.engine.ZeroAllocAudioMixer
+import com.framelite.recorder.model.CaptureOrientation
 import com.framelite.recorder.model.RecordingConfig
 import com.framelite.recorder.model.RecordingState
 import com.framelite.recorder.overlay.FloatingControlOverlay
+import com.framelite.recorder.ui.CaptureLaunchHelper
 import com.framelite.recorder.ui.MainActivity
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -135,23 +145,45 @@ class ScreenRecordService : Service() {
     private var activeSeconds = 0L
     private var remainingCountdownSeconds = 0
     private var pendingConfig: RecordingConfig? = null
+    private var activeConfig: RecordingConfig? = null
     private var activeConfigUsesMic = false
     private var activeConfigFps = 60
+    private var activeEncoderWidth = 0
+    private var activeEncoderHeight = 0
+    private var activeDensityDpi = 0
     private var activeFallbackBitrateBps = 0
     private var nextStorageCheckActiveSecond = 0L
+
+    private var lastVirtualDisplayWidth = 0
+    private var lastVirtualDisplayHeight = 0
+    private var lastObservedDisplayWidth = 0
+    private var lastObservedDisplayHeight = 0
+    private var lastDisplayRotation = -1
+    private var lastDisplayModePhysicalWidth = 0
+    private var lastDisplayModePhysicalHeight = 0
+    private val legacyDisplayMetrics = DisplayMetrics()
 
     private var isThermallyThrottled = false
     private var lastThermalThrottleElapsedMs = 0L
 
     @Volatile
     private var isPaused = false
+    @Volatile
+    private var hasActiveCapturedContentResize = false
+    @Volatile
+    private var isCapturedContentVisible = true
+    @Volatile
+    private var hasCompletedInitialAudioCallbackRegistration = false
     private val isSessionActive = AtomicBoolean(false)
     private val isCaptureActive = AtomicBoolean(false)
     private val isShuttingDown = AtomicBoolean(false)
     private val isScreenOffReceiverRegistered = AtomicBoolean(false)
     private val isBatteryReceiverRegistered = AtomicBoolean(false)
     private val isThermalListenerRegistered = AtomicBoolean(false)
+    private val isDisplayListenerRegistered = AtomicBoolean(false)
+    private val isAudioDeviceCallbackRegistered = AtomicBoolean(false)
     private val isLowBatteryStopTriggered = AtomicBoolean(false)
+    private val hasShownInternalAudioBlockedHint = AtomicBoolean(false)
 
     private val countdownRunnable = object : Runnable {
         override fun run() {
@@ -182,6 +214,10 @@ class ScreenRecordService : Service() {
 
     private val restoreThermalBitrateRunnable = Runnable {
         restoreThermalBitrate()
+    }
+
+    private val markInitialAudioCallbackDoneRunnable = Runnable {
+        hasCompletedInitialAudioCallbackRegistration = true
     }
 
     private val timerRunnable = object : Runnable {
@@ -219,6 +255,81 @@ class ScreenRecordService : Service() {
             // Triggered when user taps Android 15+ status bar chip or system revokes projection
             Log.i(TAG, "System MediaProjection.Callback.onStop() invoked")
             stopRecordingAndShutdown()
+        }
+
+        @SuppressLint("NewApi")
+        override fun onCapturedContentResize(width: Int, height: Int) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+            if (!isSessionActive.get() || !isCaptureActive.get() || isShuttingDown.get()) return
+            if (width <= 0 || height <= 0) return
+
+            hasActiveCapturedContentResize = true
+            val fitted = CaptureLaunchHelper.computeAspectFittedBounds(
+                contentWidth = width,
+                contentHeight = height,
+                maxEncoderWidth = activeEncoderWidth,
+                maxEncoderHeight = activeEncoderHeight
+            )
+            resizeVirtualDisplayIfNeeded(fitted.width, fitted.height)
+        }
+
+        @SuppressLint("NewApi")
+        override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+            if (!isSessionActive.get() || !isCaptureActive.get() || isShuttingDown.get()) return
+
+            // Keep MonotonicPtsClock unpaused so audio continues uninterrupted while target is hidden.
+            val wasVisible = isCapturedContentVisible
+            isCapturedContentVisible = isVisible
+            Log.d(TAG, "Captured content visibility changed: isVisible=$isVisible")
+            if (isVisible && !wasVisible && !isPaused) {
+                videoEngine?.requestSyncFrame()
+            }
+        }
+    }
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+
+        override fun onDisplayRemoved(displayId: Int) = Unit
+
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY) return
+            if (!isSessionActive.get() || !isCaptureActive.get() || isShuttingDown.get()) return
+            if (hasActiveCapturedContentResize) return
+            val config = activeConfig ?: return
+            if (config.orientation != CaptureOrientation.AUTO) return
+
+            val bounds = readCurrentDefaultDisplayBounds() ?: return
+            val displayWidth = bounds.first
+            val displayHeight = bounds.second
+            if (displayWidth <= 0 || displayHeight <= 0) return
+            if (displayWidth == lastObservedDisplayWidth && displayHeight == lastObservedDisplayHeight) {
+                return
+            }
+
+            lastObservedDisplayWidth = displayWidth
+            lastObservedDisplayHeight = displayHeight
+            val fitted = CaptureLaunchHelper.computeAspectFittedBounds(
+                contentWidth = displayWidth,
+                contentHeight = displayHeight,
+                maxEncoderWidth = activeEncoderWidth,
+                maxEncoderHeight = activeEncoderHeight
+            )
+            resizeVirtualDisplayIfNeeded(fitted.width, fitted.height)
+        }
+    }
+
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            if (!hasCompletedInitialAudioCallbackRegistration) return
+            if (!isSessionActive.get() || !isCaptureActive.get() || isShuttingDown.get()) return
+            audioMixer?.onAudioRouteChanged()
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            if (!isSessionActive.get() || !isCaptureActive.get() || isShuttingDown.get()) return
+            audioMixer?.onAudioRouteChanged()
         }
     }
 
@@ -280,6 +391,7 @@ class ScreenRecordService : Service() {
         activeSeconds = 0L
         remainingCountdownSeconds = 0
         pendingConfig = null
+        resetSessionCaptureState()
         activeConfigUsesMic = config.usesMicrophone
         activeConfigFps = config.fps
         activeFallbackBitrateBps = 0
@@ -388,14 +500,40 @@ class ScreenRecordService : Service() {
         videoEngine = video
 
         if (config.hasAudio) {
-            val audio = ZeroAllocAudioMixer(config, projection, sync) { err ->
-                mainHandler.post {
-                    stopRecordingAndShutdown(errorMessage = err)
+            val audio = ZeroAllocAudioMixer(
+                config,
+                projection,
+                sync,
+                { err ->
+                    mainHandler.post {
+                        stopRecordingAndShutdown(errorMessage = err)
+                    }
+                },
+                onInternalAudioPossiblyBlocked = {
+                    mainHandler.post {
+                        showInternalAudioBlockedHint()
+                    }
                 }
-            }
+            )
             audio.prepareAndStart()
             audioMixer = audio
         }
+
+        activeConfig = config
+        activeEncoderWidth = config.alignedWidth
+        activeEncoderHeight = config.alignedHeight
+        activeDensityDpi = config.densityDpi
+        hasActiveCapturedContentResize = false
+        isCapturedContentVisible = true
+        lastVirtualDisplayWidth = config.alignedWidth
+        lastVirtualDisplayHeight = config.alignedHeight
+        val initialDisplayBounds = if (config.orientation == CaptureOrientation.AUTO) {
+            readCurrentDefaultDisplayBounds()
+        } else {
+            null
+        }
+        lastObservedDisplayWidth = initialDisplayBounds?.first ?: config.rawWidth
+        lastObservedDisplayHeight = initialDisplayBounds?.second ?: config.rawHeight
 
         // 5. Connect VirtualDisplay directly to MediaCodec Input Surface (Zero-Copy)
         virtualDisplay = projection.createVirtualDisplay(
@@ -434,6 +572,12 @@ class ScreenRecordService : Service() {
 
         registerThermalListener()
         registerBatteryChangedReceiver()
+        if (config.orientation == CaptureOrientation.AUTO) {
+            registerDisplayListener()
+        }
+        if (config.hasAudio) {
+            registerAudioDeviceCallback()
+        }
     }
 
     private fun togglePause() {
@@ -497,6 +641,7 @@ class ScreenRecordService : Service() {
         mainHandler.removeCallbacks(countdownRunnable)
         mainHandler.removeCallbacks(timerRunnable)
         mainHandler.removeCallbacks(restoreThermalBitrateRunnable)
+        mainHandler.removeCallbacks(markInitialAudioCallbackDoneRunnable)
         pendingConfig = null
         remainingCountdownSeconds = 0
         isThermallyThrottled = false
@@ -504,9 +649,12 @@ class ScreenRecordService : Service() {
         activeFallbackBitrateBps = 0
         nextStorageCheckActiveSecond = 0L
         isLowBatteryStopTriggered.set(false)
+        unregisterDisplayListener()
+        unregisterAudioDeviceCallback()
         unregisterThermalListener()
         unregisterBatteryChangedReceiver()
         unregisterScreenOffReceiver()
+        resetSessionCaptureState()
 
         val currentOverlay = overlay
         overlay = null
@@ -737,6 +885,174 @@ class ScreenRecordService : Service() {
         }
     }
 
+    private fun resetSessionCaptureState() {
+        activeConfig = null
+        activeEncoderWidth = 0
+        activeEncoderHeight = 0
+        activeDensityDpi = 0
+        hasActiveCapturedContentResize = false
+        isCapturedContentVisible = true
+        lastVirtualDisplayWidth = 0
+        lastVirtualDisplayHeight = 0
+        lastObservedDisplayWidth = 0
+        lastObservedDisplayHeight = 0
+        lastDisplayRotation = -1
+        lastDisplayModePhysicalWidth = 0
+        lastDisplayModePhysicalHeight = 0
+        hasCompletedInitialAudioCallbackRegistration = false
+        hasShownInternalAudioBlockedHint.set(false)
+    }
+
+    private fun resizeVirtualDisplayIfNeeded(targetWidth: Int, targetHeight: Int) {
+        if (!isSessionActive.get() || !isCaptureActive.get() || isShuttingDown.get()) return
+        val display = virtualDisplay ?: return
+        if (targetWidth <= 0 || targetHeight <= 0) return
+        if (targetWidth == lastVirtualDisplayWidth && targetHeight == lastVirtualDisplayHeight) {
+            return
+        }
+        val densityDpi = activeDensityDpi.coerceAtLeast(1)
+        try {
+            display.resize(targetWidth, targetHeight, densityDpi)
+            lastVirtualDisplayWidth = targetWidth
+            lastVirtualDisplayHeight = targetHeight
+            if (!isPaused) {
+                videoEngine?.requestSyncFrame()
+            }
+            Log.d(TAG, "Resized VirtualDisplay to ${targetWidth}x${targetHeight} (${densityDpi} dpi)")
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to resize VirtualDisplay to ${targetWidth}x${targetHeight}", e)
+        }
+    }
+
+    private fun registerDisplayListener() {
+        if (!isDisplayListenerRegistered.compareAndSet(false, true)) return
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        if (dm == null) {
+            isDisplayListenerRegistered.set(false)
+            return
+        }
+        try {
+            dm.registerDisplayListener(displayListener, mainHandler)
+        } catch (e: Exception) {
+            isDisplayListenerRegistered.set(false)
+            Log.w(TAG, "Unable to register DisplayListener", e)
+        }
+    }
+
+    private fun unregisterDisplayListener() {
+        if (!isDisplayListenerRegistered.compareAndSet(true, false)) return
+        try {
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            dm?.unregisterDisplayListener(displayListener)
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to unregister DisplayListener", e)
+        }
+    }
+
+    private fun readCurrentDefaultDisplayBounds(): Pair<Int, Int>? {
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return null
+        val display = dm.getDisplay(Display.DEFAULT_DISPLAY) ?: return null
+
+        val mode = display.mode
+        val rotation = display.rotation
+        val physicalW = mode?.physicalWidth ?: 0
+        val physicalH = mode?.physicalHeight ?: 0
+
+        // Ignore LTPO refresh-rate / brightness onDisplayChanged churn when mode dimensions and rotation are unchanged
+        if (lastObservedDisplayWidth > 0 &&
+            lastObservedDisplayHeight > 0 &&
+            rotation == lastDisplayRotation &&
+            physicalW > 0 &&
+            physicalH > 0 &&
+            physicalW == lastDisplayModePhysicalWidth &&
+            physicalH == lastDisplayModePhysicalHeight
+        ) {
+            return lastObservedDisplayWidth to lastObservedDisplayHeight
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val wmBounds = try {
+                val windowContext = createDisplayContext(display)
+                    .createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
+                (windowContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+                    ?.maximumWindowMetrics
+                    ?.bounds
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to read maximumWindowMetrics from window context", e)
+                null
+            }
+            if (wmBounds != null && wmBounds.width() > 0 && wmBounds.height() > 0) {
+                lastDisplayRotation = rotation
+                lastDisplayModePhysicalWidth = physicalW
+                lastDisplayModePhysicalHeight = physicalH
+                return wmBounds.width() to wmBounds.height()
+            }
+        }
+
+        if (physicalW > 0 && physicalH > 0) {
+            lastDisplayRotation = rotation
+            lastDisplayModePhysicalWidth = physicalW
+            lastDisplayModePhysicalHeight = physicalH
+            return if (rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270) {
+                physicalH to physicalW
+            } else {
+                physicalW to physicalH
+            }
+        }
+
+        return readLegacyDisplayRealBounds(display)?.also {
+            lastDisplayRotation = rotation
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readLegacyDisplayRealBounds(display: Display): Pair<Int, Int>? {
+        display.getRealMetrics(legacyDisplayMetrics)
+        val w = legacyDisplayMetrics.widthPixels
+        val h = legacyDisplayMetrics.heightPixels
+        return if (w > 0 && h > 0) w to h else null
+    }
+
+    private fun registerAudioDeviceCallback() {
+        if (!isAudioDeviceCallbackRegistered.compareAndSet(false, true)) return
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (audioManager == null) {
+            isAudioDeviceCallbackRegistered.set(false)
+            return
+        }
+        hasCompletedInitialAudioCallbackRegistration = false
+        try {
+            audioManager.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
+            mainHandler.post(markInitialAudioCallbackDoneRunnable)
+        } catch (e: Exception) {
+            isAudioDeviceCallbackRegistered.set(false)
+            hasCompletedInitialAudioCallbackRegistration = false
+            Log.w(TAG, "Unable to register AudioDeviceCallback", e)
+        }
+    }
+
+    private fun unregisterAudioDeviceCallback() {
+        mainHandler.removeCallbacks(markInitialAudioCallbackDoneRunnable)
+        hasCompletedInitialAudioCallbackRegistration = false
+        if (!isAudioDeviceCallbackRegistered.compareAndSet(true, false)) return
+        try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            audioManager?.unregisterAudioDeviceCallback(audioDeviceCallback)
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to unregister AudioDeviceCallback", e)
+        }
+    }
+
+    private fun showInternalAudioBlockedHint() {
+        if (!isSessionActive.get() || !isCaptureActive.get() || isShuttingDown.get()) return
+        if (!hasShownInternalAudioBlockedHint.compareAndSet(false, true)) return
+        Toast.makeText(
+            applicationContext,
+            R.string.toast_internal_audio_blocked,
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
     private fun createPendingVideoFileDescriptor(config: RecordingConfig): Pair<Uri, ParcelFileDescriptor> {
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val displayName = "FrameLite_${timestamp}_${config.fps}fps.mp4"
@@ -892,6 +1208,9 @@ class ScreenRecordService : Service() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(restoreThermalBitrateRunnable)
+        mainHandler.removeCallbacks(markInitialAudioCallbackDoneRunnable)
+        unregisterDisplayListener()
+        unregisterAudioDeviceCallback()
         unregisterThermalListener()
         unregisterBatteryChangedReceiver()
         unregisterScreenOffReceiver()

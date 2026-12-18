@@ -21,6 +21,11 @@ data class ScreenMetrics(
     val densityDpi: Int
 )
 
+data class FittedCaptureSize(
+    val width: Int,
+    val height: Int
+)
+
 /**
  * Shared display metrics, preset capability probing, config construction, and
  * runtime permission checks used by both [MainActivity] and [QuickStartActivity].
@@ -28,6 +33,46 @@ data class ScreenMetrics(
 object CaptureLaunchHelper {
 
     private const val REFRESH_RATE_TOLERANCE_HZ = 0.5f
+
+    /**
+     * Scales [contentWidth] x [contentHeight] proportionally to fit within
+     * [maxEncoderWidth] x [maxEncoderHeight] and enforces 16-pixel macroblock alignment
+     * clamped within [16, maxEncoderWidth] and [16, maxEncoderHeight].
+     */
+    fun computeAspectFittedBounds(
+        contentWidth: Int,
+        contentHeight: Int,
+        maxEncoderWidth: Int,
+        maxEncoderHeight: Int
+    ): FittedCaptureSize {
+        val safeMaxW = maxEncoderWidth.coerceAtLeast(16)
+        val safeMaxH = maxEncoderHeight.coerceAtLeast(16)
+        val alignedMaxW = (safeMaxW and 15.inv()).coerceAtLeast(16)
+        val alignedMaxH = (safeMaxH and 15.inv()).coerceAtLeast(16)
+
+        if (contentWidth <= 0 || contentHeight <= 0) {
+            return FittedCaptureSize(alignedMaxW, alignedMaxH)
+        }
+
+        val cw = contentWidth.toLong()
+        val ch = contentHeight.toLong()
+        val mw = alignedMaxW.toLong()
+        val mh = alignedMaxH.toLong()
+
+        val scaledW: Int
+        val scaledH: Int
+        if (mw * ch <= mh * cw) {
+            scaledW = alignedMaxW
+            scaledH = (((ch * mw) + (cw / 2L)) / cw).toInt()
+        } else {
+            scaledW = (((cw * mh) + (ch / 2L)) / ch).toInt()
+            scaledH = alignedMaxH
+        }
+
+        val alignedW = (scaledW and 15.inv()).coerceIn(16, alignedMaxW)
+        val alignedH = (scaledH and 15.inv()).coerceIn(16, alignedMaxH)
+        return FittedCaptureSize(alignedW, alignedH)
+    }
 
     fun getScreenMetrics(activity: Activity): ScreenMetrics {
         val fallbackMetrics = activity.resources.displayMetrics
