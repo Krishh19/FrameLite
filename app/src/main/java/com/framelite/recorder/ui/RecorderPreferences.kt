@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.framelite.recorder.model.AudioCaptureMode
 import com.framelite.recorder.model.CaptureOrientation
+import com.framelite.recorder.model.FramePacingMode
 import com.framelite.recorder.model.QualityPreset
 import com.framelite.recorder.model.VideoBitrateOption
 
@@ -19,7 +20,8 @@ data class RecorderSettings(
     val micGainPercent: Int = RecorderPreferences.DEFAULT_GAIN_PERCENT,
     val internalGainPercent: Int = RecorderPreferences.DEFAULT_GAIN_PERCENT,
     val countdownSeconds: Int = 0,
-    val showFloatingControls: Boolean = true
+    val showFloatingControls: Boolean = true,
+    val framePacingMode: FramePacingMode = FramePacingMode.AUTO
 )
 
 /**
@@ -47,6 +49,7 @@ class RecorderPreferences(
         private const val KEY_INTERNAL_GAIN_PERCENT = "internal_gain_percent"
         private const val KEY_COUNTDOWN_SECONDS = "countdown_seconds"
         private const val KEY_SHOW_FLOATING_CONTROLS = "show_floating_controls"
+        private const val KEY_FRAME_PACING_MODE = "frame_pacing_mode"
 
         fun clampGainPercent(percent: Int): Int =
             percent.coerceIn(MIN_GAIN_PERCENT, MAX_GAIN_PERCENT)
@@ -68,6 +71,9 @@ class RecorderPreferences(
 
         fun parseAudioMode(name: String?): AudioCaptureMode =
             enumValueOrDefault(name, AudioCaptureMode.INTERNAL_AND_MIC)
+
+        fun parseFramePacingMode(name: String?): FramePacingMode =
+            enumValueOrDefault(name, FramePacingMode.AUTO)
 
         private inline fun <reified T : Enum<T>> enumValueOrDefault(
             name: String?,
@@ -97,7 +103,8 @@ class RecorderPreferences(
         countdownSeconds = sanitizeCountdownSeconds(
             prefs.getInt(KEY_COUNTDOWN_SECONDS, 0)
         ),
-        showFloatingControls = prefs.getBoolean(KEY_SHOW_FLOATING_CONTROLS, true)
+        showFloatingControls = prefs.getBoolean(KEY_SHOW_FLOATING_CONTROLS, true),
+        framePacingMode = parseFramePacingMode(prefs.getString(KEY_FRAME_PACING_MODE, null))
     )
 
     fun save(settings: RecorderSettings) {
@@ -111,6 +118,7 @@ class RecorderPreferences(
             .putInt(KEY_INTERNAL_GAIN_PERCENT, clampGainPercent(settings.internalGainPercent))
             .putInt(KEY_COUNTDOWN_SECONDS, sanitizeCountdownSeconds(settings.countdownSeconds))
             .putBoolean(KEY_SHOW_FLOATING_CONTROLS, settings.showFloatingControls)
+            .putString(KEY_FRAME_PACING_MODE, settings.framePacingMode.name)
             .apply()
     }
 }

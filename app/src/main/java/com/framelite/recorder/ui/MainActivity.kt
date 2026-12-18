@@ -38,6 +38,7 @@ import com.framelite.recorder.databinding.DialogTrimRecordingBinding
 import com.framelite.recorder.databinding.ItemRecordingBinding
 import com.framelite.recorder.model.AudioCaptureMode
 import com.framelite.recorder.model.CaptureOrientation
+import com.framelite.recorder.model.FramePacingMode
 import com.framelite.recorder.model.QualityPreset
 import com.framelite.recorder.model.RecordingConfig
 import com.framelite.recorder.model.RecordingState
@@ -290,6 +291,10 @@ class MainActivity : AppCompatActivity() {
             persistPreferences()
             refreshIdleStatusIfNeeded()
         }
+        binding.framePacingGroup.setOnCheckedChangeListener { _, _ ->
+            persistPreferences()
+            refreshIdleStatusIfNeeded()
+        }
         binding.orientationGroup.setOnCheckedChangeListener { _, _ ->
             refreshHighRefreshRatePresetSupport()
             persistPreferences()
@@ -398,6 +403,13 @@ class MainActivity : AppCompatActivity() {
             }
             binding.orientationGroup.check(orientationRadioId)
 
+            val framePacingRadioId = when (saved.framePacingMode) {
+                FramePacingMode.AUTO -> R.id.radioFramePacingAuto
+                FramePacingMode.STRICT_CFR -> R.id.radioFramePacingStrictCfr
+                FramePacingMode.BATTERY_VFR -> R.id.radioFramePacingBatteryVfr
+            }
+            binding.framePacingGroup.check(framePacingRadioId)
+
             val countdownRadioId = when (saved.countdownSeconds) {
                 3 -> R.id.radioCountdown3s
                 5 -> R.id.radioCountdown5s
@@ -453,7 +465,8 @@ class MainActivity : AppCompatActivity() {
         micGainPercent = binding.seekMicGain.progress,
         internalGainPercent = binding.seekInternalGain.progress,
         countdownSeconds = selectedCountdownSeconds(),
-        showFloatingControls = binding.switchFloatingControls.isChecked
+        showFloatingControls = binding.switchFloatingControls.isChecked,
+        framePacingMode = selectedFramePacingMode()
     )
 
     private fun persistPreferences() {
@@ -598,6 +611,13 @@ class MainActivity : AppCompatActivity() {
             R.id.radioOrientationPortrait -> CaptureOrientation.PORTRAIT
             R.id.radioOrientationLandscape -> CaptureOrientation.LANDSCAPE
             else -> CaptureOrientation.AUTO
+        }
+
+    private fun selectedFramePacingMode(): FramePacingMode =
+        when (binding.framePacingGroup.checkedRadioButtonId) {
+            R.id.radioFramePacingStrictCfr -> FramePacingMode.STRICT_CFR
+            R.id.radioFramePacingBatteryVfr -> FramePacingMode.BATTERY_VFR
+            else -> FramePacingMode.AUTO
         }
 
     private fun selectedCountdownSeconds(): Int =
@@ -920,10 +940,23 @@ class MainActivity : AppCompatActivity() {
         when (state) {
             is RecordingState.Idle -> {
                 val preset = selectedQualityPreset()
-                val bitrateMbps = selectedBitrateOption().resolveBitrateBps(preset) / 1_000_000
-                val bitrateLabel = getString(R.string.bitrate_mbps_format, bitrateMbps)
+                val bitrateOption = selectedBitrateOption()
+                val useHevc = selectedUseHevc()
+                val previewBitrateBps = RecordingConfig.resolveEncoderBitrateBps(
+                    videoBitrateBps = bitrateOption.resolveBitrateBps(preset),
+                    isAutoBitrate = bitrateOption == VideoBitrateOption.AUTO,
+                    isHevcActive = useHevc
+                )
+                val bitrateLabel = if (previewBitrateBps % 1_000_000 == 0) {
+                    getString(R.string.bitrate_mbps_format, previewBitrateBps / 1_000_000)
+                } else {
+                    getString(
+                        R.string.bitrate_mbps_decimal_format,
+                        previewBitrateBps / 1_000_000.0
+                    )
+                }
                 val codecLabel = getString(
-                    if (selectedUseHevc()) R.string.codec_hevc_short else R.string.codec_avc_short
+                    if (useHevc) R.string.codec_hevc_short else R.string.codec_avc_short
                 )
                 val countdownSeconds = selectedCountdownSeconds()
                 binding.tvStatus.text = if (countdownSeconds > 0) {
@@ -1005,6 +1038,8 @@ class MainActivity : AppCompatActivity() {
         setViewGroupChildrenEnabled(binding.bitrateChipGroup, enabled)
         binding.bitrateContainer.alpha = if (enabled) 1f else 0.55f
         setViewGroupChildrenEnabled(binding.codecGroup, enabled)
+        setViewGroupChildrenEnabled(binding.framePacingGroup, enabled)
+        binding.framePacingContainer.alpha = if (enabled) 1f else 0.55f
         setViewGroupChildrenEnabled(binding.orientationGroup, enabled)
         binding.orientationContainer.alpha = if (enabled) 1f else 0.55f
         setViewGroupChildrenEnabled(binding.countdownGroup, enabled)

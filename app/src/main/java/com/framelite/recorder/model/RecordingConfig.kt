@@ -15,6 +15,21 @@ enum class CaptureOrientation : Serializable {
     LANDSCAPE
 }
 
+enum class FramePacingMode : Serializable {
+    AUTO,
+    STRICT_CFR,
+    BATTERY_VFR;
+
+    fun resolvesToStrictCfr(fps: Int): Boolean = when (this) {
+        AUTO -> fps >= 60
+        STRICT_CFR -> true
+        BATTERY_VFR -> false
+    }
+
+    fun repeatPreviousFrameAfterUs(fps: Int): Long =
+        if (resolvesToStrictCfr(fps)) 1_000_000L / fps.coerceAtLeast(1) else 100_000L
+}
+
 enum class QualityPreset(
     val label: String,
     val shortEdgeTarget: Int,
@@ -57,7 +72,9 @@ data class RecordingConfig(
     val countdownSeconds: Int = 0,
     val orientation: CaptureOrientation = CaptureOrientation.AUTO,
     val micGainQ8: Int = DEFAULT_GAIN_Q8,
-    val internalAudioGainQ8: Int = DEFAULT_GAIN_Q8
+    val internalAudioGainQ8: Int = DEFAULT_GAIN_Q8,
+    val isAutoBitrate: Boolean = false,
+    val framePacingMode: FramePacingMode = FramePacingMode.AUTO
 ) : Serializable {
 
     /**
@@ -80,10 +97,27 @@ data class RecordingConfig(
     val usesInternalAudio: Boolean
         get() = audioMode == AudioCaptureMode.INTERNAL_ONLY || audioMode == AudioCaptureMode.INTERNAL_AND_MIC
 
+    fun resolveEncoderBitrateBps(isHevcActive: Boolean): Int =
+        resolveEncoderBitrateBps(
+            videoBitrateBps = videoBitrateBps,
+            isAutoBitrate = isAutoBitrate,
+            isHevcActive = isHevcActive
+        )
+
     companion object {
         private const val serialVersionUID: Long = 1L
         const val DEFAULT_GAIN_Q8 = 204
         const val MAX_GAIN_Q8 = 384
+
+        fun resolveEncoderBitrateBps(
+            videoBitrateBps: Int,
+            isAutoBitrate: Boolean,
+            isHevcActive: Boolean
+        ): Int = if (isAutoBitrate && isHevcActive) {
+            ((videoBitrateBps.toLong() * 3L) / 4L).toInt().coerceAtLeast(1_000_000)
+        } else {
+            videoBitrateBps.coerceAtLeast(1_000_000)
+        }
 
         fun gainPercentToQ8(percent: Int): Int =
             ((percent.coerceIn(0, 150) * DEFAULT_GAIN_Q8) + 50) / 100
@@ -113,7 +147,9 @@ data class RecordingConfig(
             countdownSeconds: Int = 0,
             orientation: CaptureOrientation = CaptureOrientation.AUTO,
             micGainQ8: Int = DEFAULT_GAIN_Q8,
-            internalAudioGainQ8: Int = DEFAULT_GAIN_Q8
+            internalAudioGainQ8: Int = DEFAULT_GAIN_Q8,
+            isAutoBitrate: Boolean = false,
+            framePacingMode: FramePacingMode = FramePacingMode.AUTO
         ): RecordingConfig {
             val safeWidth = screenWidth.coerceAtLeast(16)
             val safeHeight = screenHeight.coerceAtLeast(16)
@@ -153,7 +189,9 @@ data class RecordingConfig(
                 countdownSeconds = safeCountdownSeconds,
                 orientation = orientation,
                 micGainQ8 = safeMicGainQ8,
-                internalAudioGainQ8 = safeInternalAudioGainQ8
+                internalAudioGainQ8 = safeInternalAudioGainQ8,
+                isAutoBitrate = isAutoBitrate,
+                framePacingMode = framePacingMode
             )
         }
     }
