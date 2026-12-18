@@ -27,12 +27,18 @@
     <string name="bitrate_20_mbps">20 Mbps</string>
     <string name="bitrate_24_mbps">24 Mbps</string>
     <string name="bitrate_mbps_format">%1$d Mbps</string>
+    <string name="bitrate_mbps_decimal_format">%1$.1f Mbps</string>
 
     <string name="codec_section_title">Video Codec</string>
     <string name="codec_avc">H.264 AVC (Default • Best Compatibility)</string>
     <string name="codec_hevc">H.265 HEVC (Higher Efficiency)</string>
     <string name="codec_avc_short">H.264 AVC</string>
     <string name="codec_hevc_short">H.265 HEVC</string>
+
+    <string name="frame_pacing_section_title">Frame Pacing</string>
+    <string name="frame_pacing_auto">Auto</string>
+    <string name="frame_pacing_strict_cfr">Strict CFR</string>
+    <string name="frame_pacing_battery_vfr">Battery VFR</string>
 
     <string name="orientation_section_title">Orientation Lock</string>
     <string name="orientation_auto">Auto</string>

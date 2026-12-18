@@ -29,6 +29,12 @@ class VideoEncoderEngine(
         private const val MIN_CODEC_SKEW_US = -50_000L
 
         /**
+         * Low-latency queue minimization (API 30+) is enabled for high-FPS (60+ FPS) modes
+         * and omitted on 30 FPS Battery Saver to avoid extra encoder power draw.
+         */
+        fun shouldEnableLowLatency(fps: Int): Boolean = fps >= 60
+
+        /**
          * Queries hardware encoder [MediaCodecInfo.VideoCapabilities] for support of the
          * 16-pixel-aligned resolution at [fps]. For [fps] <= 60, returns true as a baseline
          * fallback unless a matching hardware encoder explicitly reports unsupported.
@@ -126,9 +132,21 @@ class VideoEncoderEngine(
     var activeMimeType: String = MediaFormat.MIMETYPE_VIDEO_AVC
         private set
 
+    @Volatile
+    var activeInitialBitrateBps: Int = config.videoBitrateBps
+        private set
+
     private val isRunning = AtomicBoolean(false)
     private val isStopping = AtomicBoolean(false)
     private var drainThread: Thread? = null
+
+    private val bitrateBundleLock = Any()
+    private val bitrateParamsBundle = Bundle(1)
+
+    private val syncFrameBundleLock = Any()
+    private val syncFrameParamsBundle = Bundle(1).apply {
+        putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+    }
 
     fun prepareAndStart(): Surface {
         val (codec, surface) = createEncoderWithFallback()
@@ -146,19 +164,37 @@ class VideoEncoderEngine(
     }
 
     /**
-     * Requests an immediate IDR keyframe from the running encoder.
+     * Requests an immediate IDR keyframe from the running encoder using a pre-allocated [Bundle].
      * Typically invoked by ScreenRecordService when resuming after pause.
      */
     fun requestSyncFrame() {
         if (!isRunning.get() || isStopping.get()) return
         val codec = encoder ?: return
         try {
-            val params = Bundle(1).apply {
-                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+            synchronized(syncFrameBundleLock) {
+                syncFrameParamsBundle.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                codec.setParameters(syncFrameParamsBundle)
             }
-            codec.setParameters(params)
         } catch (e: Exception) {
             Log.w(TAG, "requestSyncFrame ignored: ${e.message}")
+        }
+    }
+
+    /**
+     * Dynamically adjusts target video bitrate on the running encoder using a pre-allocated
+     * [Bundle]. Typically invoked by ScreenRecordService on thermal throttle or cooldown restore.
+     */
+    fun updateBitrate(newBitrateBps: Int) {
+        if (!isRunning.get() || isStopping.get()) return
+        val codec = encoder ?: return
+        if (newBitrateBps <= 0) return
+        try {
+            synchronized(bitrateBundleLock) {
+                bitrateParamsBundle.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, newBitrateBps)
+                codec.setParameters(bitrateParamsBundle)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "updateBitrate ignored: ${e.message}")
         }
     }
 
@@ -196,6 +232,9 @@ class VideoEncoderEngine(
 
     private fun createConfiguredEncoder(targetMimeType: String): Pair<MediaCodec, Surface> {
         val safeFps = config.fps.coerceAtLeast(1)
+        val resolvedBitrate = config.resolveEncoderBitrateBps(
+            isHevcActive = (targetMimeType == MediaFormat.MIMETYPE_VIDEO_HEVC)
+        )
         val format = MediaFormat.createVideoFormat(
             targetMimeType,
             config.alignedWidth,
@@ -205,19 +244,21 @@ class VideoEncoderEngine(
                 MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
             )
-            setInteger(MediaFormat.KEY_BIT_RATE, config.videoBitrateBps)
+            setInteger(MediaFormat.KEY_BIT_RATE, resolvedBitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
             setInteger(MediaFormat.KEY_CAPTURE_RATE, safeFps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
 
-            // Minimize internal encoder frame queue to keep RAM flat (API 30+)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // Minimize internal encoder frame queue to keep RAM flat on >= 60 FPS (API 30+)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && shouldEnableLowLatency(safeFps)) {
                 setInteger(MediaFormat.KEY_LATENCY, 0)
             }
 
-            // Repeat last frame every 16.66ms (at 60fps) if UI is static so output stays true CFR
-            val frameIntervalUs = 1_000_000L / safeFps
-            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, frameIntervalUs)
+            // Repeat last frame according to resolved CFR/VFR frame pacing policy if UI is static
+            setLong(
+                MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER,
+                config.framePacingMode.repeatPreviousFrameAfterUs(safeFps)
+            )
         }
 
         var codec: MediaCodec? = null
@@ -228,6 +269,7 @@ class VideoEncoderEngine(
             surface = codec.createInputSurface()
             codec.start()
             activeMimeType = targetMimeType
+            activeInitialBitrateBps = resolvedBitrate
             return codec to surface
         } catch (e: Exception) {
             try {

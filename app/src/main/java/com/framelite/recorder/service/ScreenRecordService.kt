@@ -19,16 +19,20 @@ import android.hardware.display.VirtualDisplay
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.StatFs
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Log
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -54,6 +58,7 @@ class ScreenRecordService : Service() {
         private const val TAG = "ScreenRecordService"
         private const val CHANNEL_ID = "framelite_recording_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val ALERT_NOTIFICATION_ID = 1002
 
         const val ACTION_START = "com.framelite.recorder.action.START"
         const val ACTION_TOGGLE_PAUSE = "com.framelite.recorder.action.TOGGLE_PAUSE"
@@ -66,12 +71,41 @@ class ScreenRecordService : Service() {
         const val EXTRA_QUICK_START = "extra_quick_start"
 
         private const val LOW_STORAGE_THRESHOLD_BYTES = 150L * 1024L * 1024L
+        private const val THERMAL_RESTORE_COOLDOWN_MS = 15_000L
+        private const val LOW_BATTERY_THRESHOLD_PERCENT = 3
+        private const val MIN_THROTTLED_BITRATE_BPS = 2_000_000
 
         private val _state = MutableStateFlow<RecordingState>(RecordingState.Idle)
         val state: StateFlow<RecordingState> = _state.asStateFlow()
 
         private val _isMicMuted = MutableStateFlow(false)
         val isMicMuted: StateFlow<Boolean> = _isMicMuted.asStateFlow()
+
+        fun shouldThrottleThermalStatus(status: Int): Boolean =
+            status >= PowerManager.THERMAL_STATUS_SEVERE
+
+        fun shouldRestoreThermalStatus(status: Int): Boolean =
+            status <= PowerManager.THERMAL_STATUS_MODERATE
+
+        fun computeThrottledBitrateBps(baseBitrateBps: Int): Int =
+            ((baseBitrateBps.toLong() * 70L) / 100L)
+                .toInt()
+                .coerceAtLeast(MIN_THROTTLED_BITRATE_BPS)
+                .coerceAtMost(baseBitrateBps)
+
+        fun computeBatteryPercent(level: Int, scale: Int): Int? =
+            if (level >= 0 && scale > 0) ((level.toLong() * 100L) / scale.toLong()).toInt() else null
+
+        fun shouldStopForLowBattery(level: Int, scale: Int, plugged: Int): Boolean {
+            val percent = computeBatteryPercent(level, scale)
+            return percent != null && percent <= LOW_BATTERY_THRESHOLD_PERCENT && plugged == 0
+        }
+
+        fun computeStorageCheckIntervalSeconds(availableBytes: Long): Long = when {
+            availableBytes > 2L * 1024L * 1024L * 1024L -> 45L
+            availableBytes >= 500L * 1024L * 1024L -> 15L
+            else -> 5L
+        }
 
         fun buildStartIntent(
             context: Context,
@@ -103,6 +137,11 @@ class ScreenRecordService : Service() {
     private var pendingConfig: RecordingConfig? = null
     private var activeConfigUsesMic = false
     private var activeConfigFps = 60
+    private var activeFallbackBitrateBps = 0
+    private var nextStorageCheckActiveSecond = 0L
+
+    private var isThermallyThrottled = false
+    private var lastThermalThrottleElapsedMs = 0L
 
     @Volatile
     private var isPaused = false
@@ -110,6 +149,9 @@ class ScreenRecordService : Service() {
     private val isCaptureActive = AtomicBoolean(false)
     private val isShuttingDown = AtomicBoolean(false)
     private val isScreenOffReceiverRegistered = AtomicBoolean(false)
+    private val isBatteryReceiverRegistered = AtomicBoolean(false)
+    private val isThermalListenerRegistered = AtomicBoolean(false)
+    private val isLowBatteryStopTriggered = AtomicBoolean(false)
 
     private val countdownRunnable = object : Runnable {
         override fun run() {
@@ -138,6 +180,10 @@ class ScreenRecordService : Service() {
         }
     }
 
+    private val restoreThermalBitrateRunnable = Runnable {
+        restoreThermalBitrate()
+    }
+
     private val timerRunnable = object : Runnable {
         override fun run() {
             if (!isSessionActive.get() || !isCaptureActive.get() || isShuttingDown.get()) return
@@ -145,15 +191,26 @@ class ScreenRecordService : Service() {
                 activeSeconds++
                 _state.value = RecordingState.Recording(activeSeconds)
                 overlay?.updateState(activeSeconds, isPaused = false)
-                if (activeSeconds % 5L == 0L && isStorageCriticallyLow()) {
-                    Log.w(TAG, "Low device storage (< 150 MB free); auto-finalizing recording")
-                    stopRecordingAndShutdown(
-                        errorMessage = "Stopped: low device storage (< 150 MB free)"
-                    )
+                if (activeSeconds >= nextStorageCheckActiveSecond &&
+                    !checkStorageAndScheduleNext(activeSeconds)
+                ) {
                     return
                 }
             }
             mainHandler.postDelayed(this, 1_000L)
+        }
+    }
+
+    private val thermalStatusListener = PowerManager.OnThermalStatusChangedListener { status ->
+        if (!isSessionActive.get() || !isCaptureActive.get() || isShuttingDown.get()) {
+            return@OnThermalStatusChangedListener
+        }
+        handleThermalStatus(status)
+    }
+
+    private val batteryChangedReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            handleBatteryChanged(intent)
         }
     }
 
@@ -225,6 +282,11 @@ class ScreenRecordService : Service() {
         pendingConfig = null
         activeConfigUsesMic = config.usesMicrophone
         activeConfigFps = config.fps
+        activeFallbackBitrateBps = 0
+        nextStorageCheckActiveSecond = 0L
+        isThermallyThrottled = false
+        lastThermalThrottleElapsedMs = 0L
+        isLowBatteryStopTriggered.set(false)
         _isMicMuted.value = false
         _state.value = RecordingState.Idle
 
@@ -304,6 +366,10 @@ class ScreenRecordService : Service() {
         projection: MediaProjection,
         config: RecordingConfig
     ) {
+        if (!checkStorageAndScheduleNext(currentActiveSeconds = 0L)) {
+            return
+        }
+
         // 3. Open Scoped Storage MediaStore FileDescriptor for zero-copy disk writes
         val (uri, pfd) = createPendingVideoFileDescriptor(config)
         outputUri = uri
@@ -345,6 +411,7 @@ class ScreenRecordService : Service() {
 
         isPaused = false
         activeSeconds = 0L
+        activeFallbackBitrateBps = config.videoBitrateBps
         isCaptureActive.set(true)
         _state.value = RecordingState.Recording(0L)
         FrameLiteTileService.requestTileUpdate(this)
@@ -364,6 +431,9 @@ class ScreenRecordService : Service() {
 
         postNotificationIfAllowed(buildNotification(isPaused = false))
         mainHandler.postDelayed(timerRunnable, 1_000L)
+
+        registerThermalListener()
+        registerBatteryChangedReceiver()
     }
 
     private fun togglePause() {
@@ -426,8 +496,16 @@ class ScreenRecordService : Service() {
 
         mainHandler.removeCallbacks(countdownRunnable)
         mainHandler.removeCallbacks(timerRunnable)
+        mainHandler.removeCallbacks(restoreThermalBitrateRunnable)
         pendingConfig = null
         remainingCountdownSeconds = 0
+        isThermallyThrottled = false
+        lastThermalThrottleElapsedMs = 0L
+        activeFallbackBitrateBps = 0
+        nextStorageCheckActiveSecond = 0L
+        isLowBatteryStopTriggered.set(false)
+        unregisterThermalListener()
+        unregisterBatteryChangedReceiver()
         unregisterScreenOffReceiver()
 
         val currentOverlay = overlay
@@ -479,17 +557,164 @@ class ScreenRecordService : Service() {
         stopSelf()
     }
 
-    private fun isStorageCriticallyLow(): Boolean {
+    private fun queryAvailableStorageBytes(): Long? {
         return try {
             val storageDir = getExternalFilesDir(Environment.DIRECTORY_MOVIES)
                 ?: getExternalFilesDir(null)
                 ?: filesDir
             val stat = StatFs(storageDir.absolutePath)
-            stat.availableBytes < LOW_STORAGE_THRESHOLD_BYTES
+            stat.availableBytes
         } catch (e: Exception) {
             Log.w(TAG, "Unable to query storage free space via StatFs", e)
-            false
+            null
         }
+    }
+
+    private fun checkStorageAndScheduleNext(currentActiveSeconds: Long): Boolean {
+        val availableBytes = queryAvailableStorageBytes()
+        if (availableBytes == null) {
+            nextStorageCheckActiveSecond = currentActiveSeconds + 15L
+            return true
+        }
+        if (availableBytes < LOW_STORAGE_THRESHOLD_BYTES) {
+            Log.w(TAG, "Low device storage (< 150 MB free); auto-finalizing recording")
+            stopRecordingAndShutdown(
+                errorMessage = "Stopped: low device storage (< 150 MB free)"
+            )
+            return false
+        }
+        val intervalSeconds = computeStorageCheckIntervalSeconds(availableBytes)
+        nextStorageCheckActiveSecond = currentActiveSeconds + intervalSeconds
+        return true
+    }
+
+    private fun registerThermalListener() {
+        if (!isThermalListenerRegistered.compareAndSet(false, true)) return
+        val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (powerManager == null) {
+            isThermalListenerRegistered.set(false)
+            return
+        }
+        try {
+            powerManager.addThermalStatusListener(
+                ContextCompat.getMainExecutor(this),
+                thermalStatusListener
+            )
+        } catch (e: Exception) {
+            isThermalListenerRegistered.set(false)
+            Log.w(TAG, "Unable to register thermal status listener", e)
+            return
+        }
+        try {
+            handleThermalStatus(powerManager.currentThermalStatus)
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to inspect current thermal status", e)
+        }
+    }
+
+    private fun unregisterThermalListener() {
+        if (!isThermalListenerRegistered.compareAndSet(true, false)) return
+        try {
+            val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            powerManager?.removeThermalStatusListener(thermalStatusListener)
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to unregister thermal status listener", e)
+        }
+    }
+
+    private fun handleThermalStatus(status: Int) {
+        when {
+            shouldThrottleThermalStatus(status) -> {
+                mainHandler.removeCallbacks(restoreThermalBitrateRunnable)
+                lastThermalThrottleElapsedMs = SystemClock.elapsedRealtime()
+                if (!isThermallyThrottled) {
+                    isThermallyThrottled = true
+                    val baseBitrate = videoEngine?.activeInitialBitrateBps ?: activeFallbackBitrateBps
+                    val throttledBitrate = computeThrottledBitrateBps(baseBitrate)
+                    videoEngine?.updateBitrate(throttledBitrate)
+                    overlay?.setThermalThrottled(true)
+                    Log.w(TAG, "Thermal status $status >= SEVERE; stepped bitrate to $throttledBitrate bps")
+                }
+            }
+            shouldRestoreThermalStatus(status) && isThermallyThrottled -> {
+                mainHandler.removeCallbacks(restoreThermalBitrateRunnable)
+                val elapsedMs = (SystemClock.elapsedRealtime() - lastThermalThrottleElapsedMs)
+                    .coerceAtLeast(0L)
+                if (elapsedMs >= THERMAL_RESTORE_COOLDOWN_MS) {
+                    restoreThermalBitrate()
+                } else {
+                    mainHandler.postDelayed(
+                        restoreThermalBitrateRunnable,
+                        THERMAL_RESTORE_COOLDOWN_MS - elapsedMs
+                    )
+                }
+            }
+        }
+    }
+
+    private fun restoreThermalBitrate() {
+        if (!isSessionActive.get() || !isCaptureActive.get() || isShuttingDown.get()) return
+        if (!isThermallyThrottled) return
+        isThermallyThrottled = false
+        val baseBitrate = videoEngine?.activeInitialBitrateBps ?: activeFallbackBitrateBps
+        if (baseBitrate > 0) {
+            videoEngine?.updateBitrate(baseBitrate)
+        }
+        overlay?.setThermalThrottled(false)
+        Log.i(TAG, "Thermal cooldown elapsed; restored bitrate to $baseBitrate bps")
+    }
+
+    private fun registerBatteryChangedReceiver() {
+        if (isBatteryReceiverRegistered.compareAndSet(false, true)) {
+            val stickyIntent = try {
+                ContextCompat.registerReceiver(
+                    this,
+                    batteryChangedReceiver,
+                    IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                )
+            } catch (e: Exception) {
+                isBatteryReceiverRegistered.set(false)
+                Log.w(TAG, "Unable to register battery changed receiver", e)
+                null
+            }
+            if (stickyIntent != null) {
+                handleBatteryChanged(stickyIntent)
+            }
+        }
+    }
+
+    private fun unregisterBatteryChangedReceiver() {
+        if (isBatteryReceiverRegistered.compareAndSet(true, false)) {
+            try {
+                unregisterReceiver(batteryChangedReceiver)
+            } catch (_: IllegalArgumentException) {
+            }
+        }
+    }
+
+    private fun handleBatteryChanged(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_BATTERY_CHANGED) return
+        if (!isSessionActive.get() || !isCaptureActive.get() || isShuttingDown.get()) return
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+        val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1)
+        if (!shouldStopForLowBattery(level, scale, plugged)) return
+        if (!isLowBatteryStopTriggered.compareAndSet(false, true)) return
+
+        Log.w(TAG, "Low battery ($level/$scale, plugged=$plugged); saving and stopping recording")
+        postNotificationIfAllowed(
+            buildLowBatteryAlertNotification(),
+            notificationId = ALERT_NOTIFICATION_ID
+        )
+        mainHandler.post {
+            Toast.makeText(
+                applicationContext,
+                "Recording saved: low battery",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+        stopRecordingAndShutdown(errorMessage = null)
     }
 
     private fun registerScreenOffReceiver() {
@@ -568,7 +793,10 @@ class ScreenRecordService : Service() {
         nm.createNotificationChannel(channel)
     }
 
-    private fun postNotificationIfAllowed(notification: Notification) {
+    private fun postNotificationIfAllowed(
+        notification: Notification,
+        notificationId: Int = NOTIFICATION_ID
+    ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
             != PackageManager.PERMISSION_GRANTED
@@ -576,8 +804,18 @@ class ScreenRecordService : Service() {
             return
         }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID, notification)
+        nm.notify(notificationId, notification)
     }
+
+    private fun buildLowBatteryAlertNotification(): Notification =
+        NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText("Recording saved: low battery")
+            .setContentIntent(createOpenMainActivityIntent())
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .build()
 
     private fun createOpenMainActivityIntent(): PendingIntent =
         PendingIntent.getActivity(
@@ -653,6 +891,9 @@ class ScreenRecordService : Service() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(restoreThermalBitrateRunnable)
+        unregisterThermalListener()
+        unregisterBatteryChangedReceiver()
         unregisterScreenOffReceiver()
         if (isSessionActive.get()) {
             stopRecordingAndShutdown()

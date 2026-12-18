@@ -432,7 +432,9 @@ class RecordingConfigTest {
             countdownSeconds = 10,
             orientation = CaptureOrientation.LANDSCAPE,
             micGainQ8 = 306,
-            internalAudioGainQ8 = 102
+            internalAudioGainQ8 = 102,
+            isAutoBitrate = true,
+            framePacingMode = FramePacingMode.BATTERY_VFR
         )
 
         val bytes = ByteArrayOutputStream().use { baos ->
@@ -441,6 +443,7 @@ class RecordingConfigTest {
                 oos.writeObject(QualityPreset.P1080_120)
                 oos.writeObject(CaptureOrientation.LANDSCAPE)
                 oos.writeObject(VideoBitrateOption.MBPS_24)
+                oos.writeObject(FramePacingMode.STRICT_CFR)
             }
             baos.toByteArray()
         }
@@ -450,10 +453,99 @@ class RecordingConfigTest {
             val restoredPreset = ois.readObject() as QualityPreset
             val restoredOrientation = ois.readObject() as CaptureOrientation
             val restoredBitrate = ois.readObject() as VideoBitrateOption
+            val restoredPacing = ois.readObject() as FramePacingMode
             assertEquals(original, restoredConfig)
+            assertTrue(restoredConfig.isAutoBitrate)
+            assertEquals(FramePacingMode.BATTERY_VFR, restoredConfig.framePacingMode)
             assertEquals(QualityPreset.P1080_120, restoredPreset)
             assertEquals(CaptureOrientation.LANDSCAPE, restoredOrientation)
             assertEquals(VideoBitrateOption.MBPS_24, restoredBitrate)
+            assertEquals(FramePacingMode.STRICT_CFR, restoredPacing)
         }
+    }
+
+    @Test
+    fun `resolveEncoderBitrateBps applies 25 percent HEVC savings only for Auto bitrate when HEVC active`() {
+        val auto1080p60 = RecordingConfig.createForPreset(
+            screenWidth = 1080,
+            screenHeight = 2400,
+            densityDpi = 420,
+            preset = QualityPreset.P1080_60,
+            useHevc = true,
+            isAutoBitrate = true,
+            framePacingMode = FramePacingMode.STRICT_CFR
+        )
+        assertTrue(auto1080p60.isAutoBitrate)
+        assertEquals(FramePacingMode.STRICT_CFR, auto1080p60.framePacingMode)
+        assertEquals(9_000_000, auto1080p60.resolveEncoderBitrateBps(isHevcActive = true))
+        assertEquals(12_000_000, auto1080p60.resolveEncoderBitrateBps(isHevcActive = false))
+
+        val defaultConfig = RecordingConfig.createForPreset(
+            screenWidth = 1080,
+            screenHeight = 2400,
+            densityDpi = 420,
+            preset = QualityPreset.P1080_60
+        )
+        assertFalse(defaultConfig.isAutoBitrate)
+        assertEquals(FramePacingMode.AUTO, defaultConfig.framePacingMode)
+
+        val auto720p30 = RecordingConfig.createForPreset(
+            screenWidth = 1080,
+            screenHeight = 2400,
+            densityDpi = 420,
+            preset = QualityPreset.P720_30,
+            useHevc = true,
+            isAutoBitrate = true
+        )
+        assertEquals(3_750_000, auto720p30.resolveEncoderBitrateBps(isHevcActive = true))
+        assertEquals(5_000_000, auto720p30.resolveEncoderBitrateBps(isHevcActive = false))
+
+        val manualHevc = RecordingConfig.createForPreset(
+            screenWidth = 1080,
+            screenHeight = 2400,
+            densityDpi = 420,
+            preset = QualityPreset.P1080_60,
+            useHevc = true,
+            videoBitrateBps = 20_000_000,
+            isAutoBitrate = false
+        )
+        assertEquals(20_000_000, manualHevc.resolveEncoderBitrateBps(isHevcActive = true))
+        assertEquals(20_000_000, manualHevc.resolveEncoderBitrateBps(isHevcActive = false))
+
+        val floorConfig = RecordingConfig(
+            rawWidth = 720,
+            rawHeight = 1600,
+            densityDpi = 320,
+            videoBitrateBps = 1_200_000,
+            useHevc = true,
+            isAutoBitrate = true
+        )
+        assertEquals(1_000_000, floorConfig.resolveEncoderBitrateBps(isHevcActive = true))
+        assertEquals(1_200_000, floorConfig.resolveEncoderBitrateBps(isHevcActive = false))
+    }
+
+    @Test
+    fun `framePacingMode resolves CFR vs VFR and repeat intervals across presets`() {
+        assertFalse(FramePacingMode.AUTO.resolvesToStrictCfr(30))
+        assertEquals(100_000L, FramePacingMode.AUTO.repeatPreviousFrameAfterUs(30))
+        assertTrue(FramePacingMode.AUTO.resolvesToStrictCfr(60))
+        assertEquals(16_666L, FramePacingMode.AUTO.repeatPreviousFrameAfterUs(60))
+        assertTrue(FramePacingMode.AUTO.resolvesToStrictCfr(90))
+        assertEquals(11_111L, FramePacingMode.AUTO.repeatPreviousFrameAfterUs(90))
+        assertTrue(FramePacingMode.AUTO.resolvesToStrictCfr(120))
+        assertEquals(8_333L, FramePacingMode.AUTO.repeatPreviousFrameAfterUs(120))
+
+        assertTrue(FramePacingMode.STRICT_CFR.resolvesToStrictCfr(30))
+        assertEquals(33_333L, FramePacingMode.STRICT_CFR.repeatPreviousFrameAfterUs(30))
+        assertTrue(FramePacingMode.STRICT_CFR.resolvesToStrictCfr(60))
+        assertEquals(16_666L, FramePacingMode.STRICT_CFR.repeatPreviousFrameAfterUs(60))
+        assertEquals(1_000_000L, FramePacingMode.STRICT_CFR.repeatPreviousFrameAfterUs(0))
+
+        assertFalse(FramePacingMode.BATTERY_VFR.resolvesToStrictCfr(30))
+        assertEquals(100_000L, FramePacingMode.BATTERY_VFR.repeatPreviousFrameAfterUs(30))
+        assertFalse(FramePacingMode.BATTERY_VFR.resolvesToStrictCfr(60))
+        assertEquals(100_000L, FramePacingMode.BATTERY_VFR.repeatPreviousFrameAfterUs(60))
+        assertFalse(FramePacingMode.BATTERY_VFR.resolvesToStrictCfr(120))
+        assertEquals(100_000L, FramePacingMode.BATTERY_VFR.repeatPreviousFrameAfterUs(120))
     }
 }

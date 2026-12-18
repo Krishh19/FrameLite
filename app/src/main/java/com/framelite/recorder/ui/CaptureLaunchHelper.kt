@@ -13,6 +13,7 @@ import com.framelite.recorder.engine.VideoEncoderEngine
 import com.framelite.recorder.model.CaptureOrientation
 import com.framelite.recorder.model.QualityPreset
 import com.framelite.recorder.model.RecordingConfig
+import com.framelite.recorder.model.VideoBitrateOption
 
 data class ScreenMetrics(
     val width: Int,
@@ -206,7 +207,9 @@ object CaptureLaunchHelper {
             countdownSeconds = settings.countdownSeconds,
             orientation = settings.orientation,
             micGainQ8 = RecordingConfig.gainPercentToQ8(settings.micGainPercent),
-            internalAudioGainQ8 = RecordingConfig.gainPercentToQ8(settings.internalGainPercent)
+            internalAudioGainQ8 = RecordingConfig.gainPercentToQ8(settings.internalGainPercent),
+            isAutoBitrate = settings.bitrateOption == VideoBitrateOption.AUTO,
+            framePacingMode = settings.framePacingMode
         )
     }
 

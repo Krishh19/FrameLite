@@ -48,6 +48,7 @@ class FloatingControlOverlay(
         private const val COLOR_STOP_BUTTON = 0xFFFF453A.toInt()
         private const val COLOR_MIC_ACTIVE = 0xFF4ADE80.toInt()
         private const val COLOR_MIC_MUTED = 0xFFF87171.toInt()
+        private const val COLOR_THERMAL_RING = 0xFFFFD60A.toInt()
 
         private const val ALPHA_ACTIVE = 1.0f
         private const val ALPHA_DIMMED = 0.45f
@@ -76,7 +77,20 @@ class FloatingControlOverlay(
     private var lastPausedState: Boolean? = null
     private var isMinimized = false
     private var isMicMuted = false
+    private var isThermalThrottled = false
+    private var lastReceivedElapsedSeconds = 0L
     private var lastDisplayedSeconds = -1L
+    private var lastCountdownSeconds = 0
+    private var lastDisplayedCountdown = -1
+
+    private var lastAppliedTimerColor: Int? = null
+    private var lastAppliedDotColor: Int? = null
+    private var lastAppliedPauseState: Boolean? = null
+    private var lastAppliedStopCountdownMode: Boolean? = null
+    private var lastAppliedMicMuted: Boolean? = null
+    private var lastAppliedThermalStroke: Boolean? = null
+    private var lastAppliedMinimizedVisibility: Boolean? = null
+    private var lastAppliedCountdownVisibility: Boolean? = null
 
     private var minX = 0
     private var minY = 0
@@ -105,6 +119,16 @@ class FloatingControlOverlay(
         lastPausedState = if (isInCountdown) null else false
         isMinimized = false
         isMicMuted = false
+        lastReceivedElapsedSeconds = 0L
+        lastCountdownSeconds = initialCountdownSeconds.coerceAtLeast(0)
+
+        lastAppliedTimerColor = Color.WHITE
+        lastAppliedPauseState = false
+        lastAppliedStopCountdownMode = isInCountdown
+        lastAppliedMicMuted = false
+        lastAppliedThermalStroke = null
+        lastAppliedMinimizedVisibility = null
+        lastAppliedCountdownVisibility = null
 
         val pill = PillLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -118,11 +142,14 @@ class FloatingControlOverlay(
             }
         }
 
+        val initialDotColor = if (isInCountdown) COLOR_DOT_PAUSED else COLOR_DOT_RECORDING
         val dotDrawable = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor(if (isInCountdown) COLOR_DOT_PAUSED else COLOR_DOT_RECORDING)
+            setColor(initialDotColor)
         }
+        lastAppliedDotColor = initialDotColor
         statusDotDrawable = dotDrawable
+        updateThermalStrokeIfNeeded()
 
         val recDot = View(context).apply {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -146,7 +173,7 @@ class FloatingControlOverlay(
 
         val timer = TextView(context).apply {
             text = if (isInCountdown) {
-                String.format(Locale.US, "%ds", initialCountdownSeconds.coerceAtLeast(0))
+                String.format(Locale.US, "%ds", lastCountdownSeconds)
             } else {
                 "00:00"
             }
@@ -155,6 +182,7 @@ class FloatingControlOverlay(
             typeface = Typeface.MONOSPACE
         }
         lastDisplayedSeconds = if (isInCountdown) -1L else 0L
+        lastDisplayedCountdown = if (isInCountdown) lastCountdownSeconds else -1
         timerText = timer
         pill.addView(
             timer,
@@ -237,43 +265,61 @@ class FloatingControlOverlay(
         }
     }
 
+    fun setThermalThrottled(throttled: Boolean) {
+        if (isThermalThrottled == throttled) return
+        isThermalThrottled = throttled
+        if (!isShowing) return
+        updateThermalStrokeIfNeeded()
+    }
+
     fun updateCountdown(remainingSeconds: Int) {
         if (!isShowing) return
+        val wasInCountdown = isInCountdown
         isInCountdown = true
         lastPausedState = null
         lastDisplayedSeconds = -1L
 
         val safeRemaining = remainingSeconds.coerceAtLeast(0)
-        timerText?.apply {
-            text = String.format(Locale.US, "%ds", safeRemaining)
-            setTextColor(Color.WHITE)
+        lastCountdownSeconds = safeRemaining
+
+        if (isMinimized && wasInCountdown) {
+            return
         }
-        statusDotDrawable?.setColor(COLOR_DOT_PAUSED)
-        stopButton?.contentDescription = "Cancel countdown"
-        applyMinimizedVisibility()
+
+        if (lastAppliedDotColor != COLOR_DOT_PAUSED) {
+            lastAppliedDotColor = COLOR_DOT_PAUSED
+            statusDotDrawable?.setColor(COLOR_DOT_PAUSED)
+        }
+        updateThermalStrokeIfNeeded()
+
+        if (!isMinimized) {
+            applyCountdownControlsState()
+            applyMinimizedVisibility()
+        }
         restoreFullAlphaOnly()
     }
 
     fun updateState(elapsedSeconds: Long, isPaused: Boolean) {
         if (!isShowing) return
+        val safeElapsed = elapsedSeconds.coerceAtLeast(0L)
+        lastReceivedElapsedSeconds = safeElapsed
+
         val stateChanged = isInCountdown || lastPausedState != isPaused
         isInCountdown = false
         lastPausedState = isPaused
 
-        if (elapsedSeconds != lastDisplayedSeconds) {
-            lastDisplayedSeconds = elapsedSeconds
-            val mins = elapsedSeconds / 60
-            val secs = elapsedSeconds % 60
-            timerText?.text = String.format(Locale.US, "%02d:%02d", mins, secs)
+        // Suppress all View/Drawable invalidations while minimized unless pause/countdown state changed.
+        if (isMinimized && !stateChanged) {
+            return
         }
-        timerText?.setTextColor(if (isPaused) COLOR_TIMER_PAUSED else Color.WHITE)
-        statusDotDrawable?.setColor(if (isPaused) COLOR_DOT_PAUSED else COLOR_DOT_RECORDING)
-        pauseButton?.apply {
-            text = if (isPaused) "▶" else "❚❚"
-            contentDescription = if (isPaused) "Resume recording" else "Pause recording"
+
+        applyStatusDotState(isPaused)
+
+        if (!isMinimized) {
+            renderElapsedTimerIfNeeded()
+            applyRecordingControlsState(isPaused)
+            applyMinimizedVisibility()
         }
-        stopButton?.contentDescription = "Stop recording"
-        applyMinimizedVisibility()
 
         if (stateChanged) {
             if (isPaused) {
@@ -287,7 +333,9 @@ class FloatingControlOverlay(
     fun updateMicMuted(muted: Boolean) {
         isMicMuted = muted
         if (!isShowing) return
-        micButton?.let { applyMicButtonState(it, muted) }
+        if (!isMinimized && showMicControl) {
+            syncMicButtonIfNeeded()
+        }
         restoreFullAlphaAndScheduleAutoDim()
     }
 
@@ -312,6 +360,15 @@ class FloatingControlOverlay(
     private fun toggleMinimized() {
         if (!isShowing) return
         isMinimized = !isMinimized
+        if (!isMinimized) {
+            if (isInCountdown) {
+                applyCountdownControlsState()
+            } else {
+                renderElapsedTimerIfNeeded()
+                applyRecordingControlsState(isPaused = lastPausedState == true)
+                syncMicButtonIfNeeded()
+            }
+        }
         applyMinimizedVisibility()
         restoreFullAlphaAndScheduleAutoDim()
         rootView?.let { view ->
@@ -321,23 +378,159 @@ class FloatingControlOverlay(
     }
 
     private fun applyMinimizedVisibility() {
-        val controlsVisibility = if (isMinimized) View.GONE else View.VISIBLE
-        pauseButton?.visibility = if (!isInCountdown && !isMinimized) View.VISIBLE else View.GONE
-        micButton?.visibility = if (!isInCountdown && !isMinimized && showMicControl) View.VISIBLE else View.GONE
-        stopButton?.visibility = controlsVisibility
+        val minimized = isMinimized
+        val inCountdown = isInCountdown
+        if (lastAppliedMinimizedVisibility == minimized &&
+            lastAppliedCountdownVisibility == inCountdown
+        ) {
+            return
+        }
+        lastAppliedMinimizedVisibility = minimized
+        lastAppliedCountdownVisibility = inCountdown
+
+        val controlsVisibility = if (minimized) View.GONE else View.VISIBLE
+        val pauseVisibility = if (!inCountdown && !minimized) View.VISIBLE else View.GONE
+        val micVisibility = if (!inCountdown && !minimized && showMicControl) View.VISIBLE else View.GONE
+
+        timerText?.let { view ->
+            if (view.visibility != controlsVisibility) {
+                view.visibility = controlsVisibility
+            }
+        }
+        pauseButton?.let { view ->
+            if (view.visibility != pauseVisibility) {
+                view.visibility = pauseVisibility
+            }
+        }
+        micButton?.let { view ->
+            if (view.visibility != micVisibility) {
+                view.visibility = micVisibility
+            }
+        }
+        stopButton?.let { view ->
+            if (view.visibility != controlsVisibility) {
+                view.visibility = controlsVisibility
+            }
+        }
 
         val timerLp = timerText?.layoutParams as? LinearLayout.LayoutParams
         if (timerLp != null) {
-            val desiredMarginEnd = if (isMinimized) 0 else dp(10)
+            val desiredMarginEnd = if (minimized) 0 else dp(10)
             if (timerLp.marginEnd != desiredMarginEnd) {
                 timerLp.marginEnd = desiredMarginEnd
                 timerText?.layoutParams = timerLp
             }
         }
-        dotContainer?.contentDescription = if (isMinimized) {
+
+        val dotLp = dotContainer?.layoutParams as? LinearLayout.LayoutParams
+        if (dotLp != null) {
+            val desiredDotMarginEnd = if (minimized) 0 else dp(2)
+            if (dotLp.marginEnd != desiredDotMarginEnd) {
+                dotLp.marginEnd = desiredDotMarginEnd
+                dotContainer?.layoutParams = dotLp
+            }
+        }
+
+        rootView?.let { pill ->
+            val desiredPaddingRight = if (minimized) dp(6) else dp(12)
+            if (pill.paddingRight != desiredPaddingRight) {
+                pill.setPadding(dp(6), dp(6), desiredPaddingRight, dp(6))
+            }
+        }
+
+        val desiredDotDesc = if (minimized) {
             "Expand recording controls"
         } else {
             "Minimize recording controls"
+        }
+        dotContainer?.let { dot ->
+            if (dot.contentDescription != desiredDotDesc) {
+                dot.contentDescription = desiredDotDesc
+            }
+        }
+    }
+
+    private fun applyStatusDotState(isPaused: Boolean) {
+        val desiredDotColor = if (isPaused) COLOR_DOT_PAUSED else COLOR_DOT_RECORDING
+        if (lastAppliedDotColor != desiredDotColor) {
+            lastAppliedDotColor = desiredDotColor
+            statusDotDrawable?.setColor(desiredDotColor)
+        }
+        updateThermalStrokeIfNeeded()
+    }
+
+    private fun updateThermalStrokeIfNeeded() {
+        val shouldShowStroke = isThermalThrottled && !isInCountdown
+        if (lastAppliedThermalStroke == shouldShowStroke) return
+        lastAppliedThermalStroke = shouldShowStroke
+        val drawable = statusDotDrawable ?: return
+        if (shouldShowStroke) {
+            drawable.setStroke(dp(2), COLOR_THERMAL_RING)
+        } else {
+            drawable.setStroke(0, Color.TRANSPARENT)
+        }
+    }
+
+    private fun renderElapsedTimerIfNeeded() {
+        val elapsed = lastReceivedElapsedSeconds
+        if (elapsed != lastDisplayedSeconds) {
+            lastDisplayedSeconds = elapsed
+            lastDisplayedCountdown = -1
+            timerText?.text = formatElapsed(elapsed)
+        }
+    }
+
+    private fun applyRecordingControlsState(isPaused: Boolean) {
+        val desiredTimerColor = if (isPaused) COLOR_TIMER_PAUSED else Color.WHITE
+        if (lastAppliedTimerColor != desiredTimerColor) {
+            lastAppliedTimerColor = desiredTimerColor
+            timerText?.setTextColor(desiredTimerColor)
+        }
+        if (lastAppliedPauseState != isPaused) {
+            lastAppliedPauseState = isPaused
+            pauseButton?.apply {
+                text = if (isPaused) "▶" else "❚❚"
+                contentDescription = if (isPaused) "Resume recording" else "Pause recording"
+            }
+        }
+        if (lastAppliedStopCountdownMode != false) {
+            lastAppliedStopCountdownMode = false
+            stopButton?.contentDescription = "Stop recording"
+        }
+    }
+
+    private fun applyCountdownControlsState() {
+        val safeRemaining = lastCountdownSeconds
+        if (lastDisplayedCountdown != safeRemaining) {
+            lastDisplayedCountdown = safeRemaining
+            lastDisplayedSeconds = -1L
+            timerText?.text = String.format(Locale.US, "%ds", safeRemaining)
+        }
+        if (lastAppliedTimerColor != Color.WHITE) {
+            lastAppliedTimerColor = Color.WHITE
+            timerText?.setTextColor(Color.WHITE)
+        }
+        if (lastAppliedStopCountdownMode != true) {
+            lastAppliedStopCountdownMode = true
+            stopButton?.contentDescription = "Cancel countdown"
+        }
+    }
+
+    private fun syncMicButtonIfNeeded() {
+        if (!showMicControl || lastAppliedMicMuted == isMicMuted) return
+        lastAppliedMicMuted = isMicMuted
+        micButton?.let { applyMicButtonState(it, isMicMuted) }
+    }
+
+    private fun formatElapsed(elapsedSeconds: Long): String {
+        val safeSeconds = elapsedSeconds.coerceAtLeast(0L)
+        val hours = safeSeconds / 3600L
+        val minutes = (safeSeconds % 3600L) / 60L
+        val seconds = safeSeconds % 60L
+        return if (hours > 0L) {
+            String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
+        } else {
+            String.format(Locale.US, "%02d:%02d", minutes, seconds)
         }
     }
 
@@ -455,7 +648,19 @@ class FloatingControlOverlay(
         lastPausedState = null
         isMinimized = false
         isMicMuted = false
+        isThermalThrottled = false
+        lastReceivedElapsedSeconds = 0L
         lastDisplayedSeconds = -1L
+        lastCountdownSeconds = 0
+        lastDisplayedCountdown = -1
+        lastAppliedTimerColor = null
+        lastAppliedDotColor = null
+        lastAppliedPauseState = null
+        lastAppliedStopCountdownMode = null
+        lastAppliedMicMuted = null
+        lastAppliedThermalStroke = null
+        lastAppliedMinimizedVisibility = null
+        lastAppliedCountdownVisibility = null
         isShowing = false
     }
 

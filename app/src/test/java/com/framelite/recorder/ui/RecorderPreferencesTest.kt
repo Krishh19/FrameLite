@@ -3,6 +3,7 @@ package com.framelite.recorder.ui
 import android.content.SharedPreferences
 import com.framelite.recorder.model.AudioCaptureMode
 import com.framelite.recorder.model.CaptureOrientation
+import com.framelite.recorder.model.FramePacingMode
 import com.framelite.recorder.model.QualityPreset
 import com.framelite.recorder.model.RecordingConfig
 import com.framelite.recorder.model.VideoBitrateOption
@@ -47,6 +48,12 @@ class RecorderPreferencesTest {
         assertEquals(AudioCaptureMode.INTERNAL_ONLY, RecorderPreferences.parseAudioMode("INTERNAL_ONLY"))
         assertEquals(AudioCaptureMode.INTERNAL_AND_MIC, RecorderPreferences.parseAudioMode(""))
         assertEquals(AudioCaptureMode.INTERNAL_AND_MIC, RecorderPreferences.parseAudioMode("BAD_MODE"))
+
+        assertEquals(FramePacingMode.STRICT_CFR, RecorderPreferences.parseFramePacingMode("STRICT_CFR"))
+        assertEquals(FramePacingMode.BATTERY_VFR, RecorderPreferences.parseFramePacingMode("BATTERY_VFR"))
+        assertEquals(FramePacingMode.AUTO, RecorderPreferences.parseFramePacingMode(null))
+        assertEquals(FramePacingMode.AUTO, RecorderPreferences.parseFramePacingMode("  "))
+        assertEquals(FramePacingMode.AUTO, RecorderPreferences.parseFramePacingMode("UNKNOWN_PACING"))
     }
 
     @Test
@@ -69,7 +76,8 @@ class RecorderPreferencesTest {
                 micGainPercent = 220, // should clamp to 150
                 internalGainPercent = -15, // should clamp to 0
                 countdownSeconds = 7, // should sanitize to 0
-                showFloatingControls = false
+                showFloatingControls = false,
+                framePacingMode = FramePacingMode.BATTERY_VFR
             )
         )
 
@@ -83,6 +91,10 @@ class RecorderPreferencesTest {
         assertEquals(0, loaded.internalGainPercent)
         assertEquals(0, loaded.countdownSeconds)
         assertFalse(loaded.showFloatingControls)
+        assertEquals(FramePacingMode.BATTERY_VFR, loaded.framePacingMode)
+
+        prefs.save(loaded.copy(framePacingMode = FramePacingMode.STRICT_CFR))
+        assertEquals(FramePacingMode.STRICT_CFR, prefs.load().framePacingMode)
 
         // Gain percentage maps cleanly into RecordingConfig Q8 gains
         assertEquals(306, RecordingConfig.gainPercentToQ8(loaded.micGainPercent))
@@ -100,6 +112,7 @@ class RecorderPreferencesTest {
                 .putInt("mic_gain_percent", 999)
                 .putInt("internal_gain_percent", -40)
                 .putInt("countdown_seconds", 42)
+                .putString("frame_pacing_mode", "CORRUPT_PACING")
                 .apply()
         }
         val prefs = RecorderPreferences(fakePrefs)
@@ -112,6 +125,7 @@ class RecorderPreferencesTest {
         assertEquals(150, loaded.micGainPercent)
         assertEquals(0, loaded.internalGainPercent)
         assertEquals(0, loaded.countdownSeconds)
+        assertEquals(FramePacingMode.AUTO, loaded.framePacingMode)
     }
 
     private class InMemorySharedPreferences : SharedPreferences {
