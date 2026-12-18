@@ -1,2 +1,2 @@
-a8ffb6a632c230bf346222956a53f2ce6aa062388b8bfe115eba4113f70b7bab  FrameLite-v1.1.0-signed.apk
-a8374c2974e505159b28df68c5e6bd6e985c8a664f5455c2c014d5195c6cc79e  app-debug.apk
+c6214efc6e35566e4bca6a122ca89cc3dfd3b1c33af11e06a40e77a05ce2dc2a  FrameLite-v1.1.1-signed.apk
+4914e37ee016da2dfd07e80ffbcc6e0cbc4aed22e1a98f37fe81d6b1fb2282ac  app-debug.apk

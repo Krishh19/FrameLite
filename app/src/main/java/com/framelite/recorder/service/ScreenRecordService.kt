@@ -15,6 +15,10 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.AudioDeviceCallback
@@ -71,6 +75,8 @@ class ScreenRecordService : Service() {
         private const val ALERT_NOTIFICATION_ID = 1002
 
         const val ACTION_START = "com.framelite.recorder.action.START"
+        const val ACTION_PAUSE = "com.framelite.recorder.action.PAUSE"
+        const val ACTION_RESUME = "com.framelite.recorder.action.RESUME"
         const val ACTION_TOGGLE_PAUSE = "com.framelite.recorder.action.TOGGLE_PAUSE"
         const val ACTION_TOGGLE_MIC_MUTE = "com.framelite.recorder.action.TOGGLE_MIC_MUTE"
         const val ACTION_STOP = "com.framelite.recorder.action.STOP"
@@ -90,6 +96,45 @@ class ScreenRecordService : Service() {
 
         private val _isMicMuted = MutableStateFlow(false)
         val isMicMuted: StateFlow<Boolean> = _isMicMuted.asStateFlow()
+
+        @Volatile
+        private var timerAccumulatedMs = 0L
+        @Volatile
+        private var timerSegmentStartElapsedMs = 0L
+        @Volatile
+        private var timerIsRunning = false
+        @Volatile
+        private var timerIsPaused = false
+
+        fun currentActiveElapsedSeconds(nowElapsedMs: Long = SystemClock.elapsedRealtime()): Long =
+            computeElapsedActiveMs(
+                accumulatedMs = timerAccumulatedMs,
+                segmentStartElapsedMs = timerSegmentStartElapsedMs,
+                isRunning = timerIsRunning,
+                isPaused = timerIsPaused,
+                nowElapsedMs = nowElapsedMs
+            ) / 1_000L
+
+        internal fun computeElapsedActiveMs(
+            accumulatedMs: Long,
+            segmentStartElapsedMs: Long,
+            isRunning: Boolean,
+            isPaused: Boolean,
+            nowElapsedMs: Long
+        ): Long {
+            if (!isRunning) return 0L
+            val totalMs = if (isPaused) {
+                accumulatedMs
+            } else {
+                accumulatedMs + (nowElapsedMs - segmentStartElapsedMs).coerceAtLeast(0L)
+            }
+            return totalMs.coerceAtLeast(0L)
+        }
+
+        internal fun computeNotificationChronometerWhenMs(
+            nowWallMs: Long,
+            elapsedActiveMs: Long
+        ): Long = nowWallMs - elapsedActiveMs.coerceAtLeast(0L)
 
         fun shouldThrottleThermalStatus(status: Int): Boolean =
             status >= PowerManager.THERMAL_STATUS_SEVERE
@@ -130,6 +175,51 @@ class ScreenRecordService : Service() {
         }
     }
 
+    internal class ShakeDetector {
+        companion object {
+            private const val GRAVITY_EARTH_MPS2 = 9.80665f
+            internal const val SHAKE_G_THRESHOLD = 2.4f
+            private const val SHAKE_G_SQUARED_THRESHOLD = SHAKE_G_THRESHOLD * SHAKE_G_THRESHOLD
+            internal const val SHAKE_WINDOW_MS = 1_200L
+            internal const val SHAKE_MIN_SAMPLE_GAP_MS = 120L
+            internal const val SHAKE_WARMUP_MS = 1_500L
+            internal const val REQUIRED_SHAKE_COUNT = 2
+        }
+
+        private var sessionStartElapsedMs = 0L
+        private var lastHitElapsedMs = 0L
+        private var shakeCount = 0
+
+        fun reset(startElapsedMs: Long) {
+            sessionStartElapsedMs = startElapsedMs
+            lastHitElapsedMs = 0L
+            shakeCount = 0
+        }
+
+        fun onSample(x: Float, y: Float, z: Float, nowElapsedMs: Long): Boolean {
+            if (nowElapsedMs - sessionStartElapsedMs < SHAKE_WARMUP_MS) {
+                return false
+            }
+            val gX = x / GRAVITY_EARTH_MPS2
+            val gY = y / GRAVITY_EARTH_MPS2
+            val gZ = z / GRAVITY_EARTH_MPS2
+            val gSquared = (gX * gX) + (gY * gY) + (gZ * gZ)
+            if (gSquared < SHAKE_G_SQUARED_THRESHOLD) {
+                return false
+            }
+            if (lastHitElapsedMs > 0L && (nowElapsedMs - lastHitElapsedMs) < SHAKE_MIN_SAMPLE_GAP_MS) {
+                return false
+            }
+            shakeCount = if (lastHitElapsedMs > 0L && (nowElapsedMs - lastHitElapsedMs) <= SHAKE_WINDOW_MS) {
+                shakeCount + 1
+            } else {
+                1
+            }
+            lastHitElapsedMs = nowElapsedMs
+            return shakeCount >= REQUIRED_SHAKE_COUNT
+        }
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var mediaProjection: MediaProjection? = null
@@ -152,7 +242,6 @@ class ScreenRecordService : Service() {
     private var activeEncoderHeight = 0
     private var activeDensityDpi = 0
     private var activeFallbackBitrateBps = 0
-    private var nextStorageCheckActiveSecond = 0L
 
     private var lastVirtualDisplayWidth = 0
     private var lastVirtualDisplayHeight = 0
@@ -182,8 +271,10 @@ class ScreenRecordService : Service() {
     private val isThermalListenerRegistered = AtomicBoolean(false)
     private val isDisplayListenerRegistered = AtomicBoolean(false)
     private val isAudioDeviceCallbackRegistered = AtomicBoolean(false)
+    private val isShakeListenerRegistered = AtomicBoolean(false)
     private val isLowBatteryStopTriggered = AtomicBoolean(false)
     private val hasShownInternalAudioBlockedHint = AtomicBoolean(false)
+    private val shakeDetector = ShakeDetector()
 
     private val countdownRunnable = object : Runnable {
         override fun run() {
@@ -220,21 +311,38 @@ class ScreenRecordService : Service() {
         hasCompletedInitialAudioCallbackRegistration = true
     }
 
-    private val timerRunnable = object : Runnable {
+    private val storageCheckRunnable = object : Runnable {
         override fun run() {
-            if (!isSessionActive.get() || !isCaptureActive.get() || isShuttingDown.get()) return
-            if (!isPaused) {
-                activeSeconds++
-                _state.value = RecordingState.Recording(activeSeconds)
-                overlay?.updateState(activeSeconds, isPaused = false)
-                if (activeSeconds >= nextStorageCheckActiveSecond &&
-                    !checkStorageAndScheduleNext(activeSeconds)
-                ) {
-                    return
-                }
+            if (!isSessionActive.get() || !isCaptureActive.get() || isShuttingDown.get() || isPaused) {
+                return
             }
-            mainHandler.postDelayed(this, 1_000L)
+            val elapsedSeconds = currentActiveElapsedSeconds()
+            activeSeconds = elapsedSeconds
+            _state.value = RecordingState.Recording(elapsedSeconds)
+            val delaySeconds = checkStorageAndResolveDelaySeconds() ?: return
+            mainHandler.postDelayed(this, delaySeconds * 1_000L)
         }
+    }
+
+    private val shakeSensorListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent?) {
+            if (event == null || event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
+            if (!isSessionActive.get() || !isCaptureActive.get() || isShuttingDown.get() || isPaused) {
+                return
+            }
+            if (shakeDetector.onSample(
+                    x = event.values[0],
+                    y = event.values[1],
+                    z = event.values[2],
+                    nowElapsedMs = SystemClock.elapsedRealtime()
+                )
+            ) {
+                Log.i(TAG, "Shake-to-stop detected; stopping and finalizing recording")
+                stopRecordingAndShutdown()
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
     }
 
     private val thermalStatusListener = PowerManager.OnThermalStatusChangedListener { status ->
@@ -264,9 +372,12 @@ class ScreenRecordService : Service() {
             if (width <= 0 || height <= 0) return
 
             hasActiveCapturedContentResize = true
-            val fitted = CaptureLaunchHelper.computeAspectFittedBounds(
+            val config = activeConfig
+            val fitted = CaptureLaunchHelper.resolveVirtualDisplayResizeBounds(
                 contentWidth = width,
                 contentHeight = height,
+                initialContentWidth = config?.rawWidth ?: 0,
+                initialContentHeight = config?.rawHeight ?: 0,
                 maxEncoderWidth = activeEncoderWidth,
                 maxEncoderHeight = activeEncoderHeight
             )
@@ -310,9 +421,11 @@ class ScreenRecordService : Service() {
 
             lastObservedDisplayWidth = displayWidth
             lastObservedDisplayHeight = displayHeight
-            val fitted = CaptureLaunchHelper.computeAspectFittedBounds(
+            val fitted = CaptureLaunchHelper.resolveVirtualDisplayResizeBounds(
                 contentWidth = displayWidth,
                 contentHeight = displayHeight,
+                initialContentWidth = config.rawWidth,
+                initialContentHeight = config.rawHeight,
                 maxEncoderWidth = activeEncoderWidth,
                 maxEncoderHeight = activeEncoderHeight
             )
@@ -373,6 +486,8 @@ class ScreenRecordService : Service() {
                     stopSelf()
                 }
             }
+            ACTION_PAUSE -> setPaused(true)
+            ACTION_RESUME -> setPaused(false)
             ACTION_TOGGLE_PAUSE -> togglePause()
             ACTION_TOGGLE_MIC_MUTE -> toggleMicMute()
             ACTION_STOP -> stopRecordingAndShutdown()
@@ -395,7 +510,7 @@ class ScreenRecordService : Service() {
         activeConfigUsesMic = config.usesMicrophone
         activeConfigFps = config.fps
         activeFallbackBitrateBps = 0
-        nextStorageCheckActiveSecond = 0L
+        resetActiveElapsedTimer()
         isThermallyThrottled = false
         lastThermalThrottleElapsedMs = 0L
         isLowBatteryStopTriggered.set(false)
@@ -478,9 +593,11 @@ class ScreenRecordService : Service() {
         projection: MediaProjection,
         config: RecordingConfig
     ) {
-        if (!checkStorageAndScheduleNext(currentActiveSeconds = 0L)) {
-            return
-        }
+        // Remove any countdown overlay synchronously before VirtualDisplay creation so
+        // SurfaceFlinger never composites the floating pill into captured video frames.
+        dismissFloatingOverlay()
+
+        val initialStorageDelaySeconds = checkStorageAndResolveDelaySeconds() ?: return
 
         // 3. Open Scoped Storage MediaStore FileDescriptor for zero-copy disk writes
         val (uri, pfd) = createPendingVideoFileDescriptor(config)
@@ -550,25 +667,13 @@ class ScreenRecordService : Service() {
         isPaused = false
         activeSeconds = 0L
         activeFallbackBitrateBps = config.videoBitrateBps
+        startActiveElapsedTimer()
         isCaptureActive.set(true)
         _state.value = RecordingState.Recording(0L)
         FrameLiteTileService.requestTileUpdate(this)
 
-        if (overlay == null && config.showFloatingControls && Settings.canDrawOverlays(this)) {
-            overlay = FloatingControlOverlay(
-                context = this,
-                onTogglePause = { togglePause() },
-                onStop = { stopRecordingAndShutdown() },
-                showMicControl = config.usesMicrophone,
-                onToggleMicMute = { toggleMicMute() }
-            ).also { it.show() }
-        } else {
-            overlay?.updateState(0L, isPaused = false)
-        }
-        overlay?.updateMicMuted(_isMicMuted.value)
-
         postNotificationIfAllowed(buildNotification(isPaused = false))
-        mainHandler.postDelayed(timerRunnable, 1_000L)
+        mainHandler.postDelayed(storageCheckRunnable, initialStorageDelaySeconds * 1_000L)
 
         registerThermalListener()
         registerBatteryChangedReceiver()
@@ -578,14 +683,24 @@ class ScreenRecordService : Service() {
         if (config.hasAudio) {
             registerAudioDeviceCallback()
         }
+        if (config.shakeToStop) {
+            registerShakeListener()
+        }
     }
 
     private fun togglePause() {
-        if (!isSessionActive.get() || !isCaptureActive.get() || isShuttingDown.get()) return
-        val nextPaused = !isPaused
-        isPaused = nextPaused
+        setPaused(!isPaused)
+    }
 
-        if (nextPaused) {
+    private fun setPaused(targetPaused: Boolean) {
+        if (!isSessionActive.get() || !isCaptureActive.get() || isShuttingDown.get()) return
+        if (isPaused == targetPaused) return
+        isPaused = targetPaused
+
+        if (targetPaused) {
+            pauseActiveElapsedTimer()
+            activeSeconds = currentActiveElapsedSeconds()
+            mainHandler.removeCallbacks(storageCheckRunnable)
             muxerSync?.setPaused(true)
             try {
                 virtualDisplay?.setSurface(null)
@@ -595,6 +710,8 @@ class ScreenRecordService : Service() {
             _state.value = RecordingState.Paused(activeSeconds)
             FrameLiteTileService.requestTileUpdate(this)
         } else {
+            resumeActiveElapsedTimer()
+            activeSeconds = currentActiveElapsedSeconds()
             muxerSync?.setPaused(false)
             try {
                 val surface = videoEngine?.inputSurface
@@ -607,10 +724,12 @@ class ScreenRecordService : Service() {
             videoEngine?.requestSyncFrame()
             _state.value = RecordingState.Recording(activeSeconds)
             FrameLiteTileService.requestTileUpdate(this)
+            val delaySeconds = checkStorageAndResolveDelaySeconds() ?: return
+            mainHandler.removeCallbacks(storageCheckRunnable)
+            mainHandler.postDelayed(storageCheckRunnable, delaySeconds * 1_000L)
         }
 
-        overlay?.updateState(activeSeconds, nextPaused)
-        postNotificationIfAllowed(buildNotification(nextPaused))
+        postNotificationIfAllowed(buildNotification(targetPaused))
     }
 
     private fun toggleMicMute() {
@@ -619,7 +738,6 @@ class ScreenRecordService : Service() {
         val nextMuted = !_isMicMuted.value
         audioMixer?.setMicMuted(nextMuted)
         _isMicMuted.value = nextMuted
-        overlay?.updateMicMuted(nextMuted)
         postNotificationIfAllowed(buildNotification(isPaused))
     }
 
@@ -639,7 +757,7 @@ class ScreenRecordService : Service() {
         }
 
         mainHandler.removeCallbacks(countdownRunnable)
-        mainHandler.removeCallbacks(timerRunnable)
+        mainHandler.removeCallbacks(storageCheckRunnable)
         mainHandler.removeCallbacks(restoreThermalBitrateRunnable)
         mainHandler.removeCallbacks(markInitialAudioCallbackDoneRunnable)
         pendingConfig = null
@@ -647,8 +765,9 @@ class ScreenRecordService : Service() {
         isThermallyThrottled = false
         lastThermalThrottleElapsedMs = 0L
         activeFallbackBitrateBps = 0
-        nextStorageCheckActiveSecond = 0L
+        resetActiveElapsedTimer()
         isLowBatteryStopTriggered.set(false)
+        unregisterShakeListener()
         unregisterDisplayListener()
         unregisterAudioDeviceCallback()
         unregisterThermalListener()
@@ -656,15 +775,7 @@ class ScreenRecordService : Service() {
         unregisterScreenOffReceiver()
         resetSessionCaptureState()
 
-        val currentOverlay = overlay
-        overlay = null
-        if (currentOverlay != null) {
-            if (Looper.myLooper() == Looper.getMainLooper()) {
-                currentOverlay.dismiss()
-            } else {
-                mainHandler.post { currentOverlay.dismiss() }
-            }
-        }
+        dismissFloatingOverlay()
 
         try {
             virtualDisplay?.release()
@@ -718,22 +829,100 @@ class ScreenRecordService : Service() {
         }
     }
 
-    private fun checkStorageAndScheduleNext(currentActiveSeconds: Long): Boolean {
-        val availableBytes = queryAvailableStorageBytes()
-        if (availableBytes == null) {
-            nextStorageCheckActiveSecond = currentActiveSeconds + 15L
-            return true
-        }
+    private fun checkStorageAndResolveDelaySeconds(): Long? {
+        val availableBytes = queryAvailableStorageBytes() ?: return 15L
         if (availableBytes < LOW_STORAGE_THRESHOLD_BYTES) {
             Log.w(TAG, "Low device storage (< 150 MB free); auto-finalizing recording")
             stopRecordingAndShutdown(
                 errorMessage = "Stopped: low device storage (< 150 MB free)"
             )
-            return false
+            return null
         }
-        val intervalSeconds = computeStorageCheckIntervalSeconds(availableBytes)
-        nextStorageCheckActiveSecond = currentActiveSeconds + intervalSeconds
-        return true
+        return computeStorageCheckIntervalSeconds(availableBytes)
+    }
+
+    private fun dismissFloatingOverlay() {
+        val currentOverlay = overlay
+        overlay = null
+        if (currentOverlay != null) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                currentOverlay.dismiss()
+            } else {
+                mainHandler.post { currentOverlay.dismiss() }
+            }
+        }
+    }
+
+    private fun startActiveElapsedTimer() {
+        timerAccumulatedMs = 0L
+        timerSegmentStartElapsedMs = SystemClock.elapsedRealtime()
+        timerIsPaused = false
+        timerIsRunning = true
+    }
+
+    private fun pauseActiveElapsedTimer() {
+        if (!timerIsRunning || timerIsPaused) return
+        val deltaMs = (SystemClock.elapsedRealtime() - timerSegmentStartElapsedMs).coerceAtLeast(0L)
+        timerAccumulatedMs += deltaMs
+        timerIsPaused = true
+    }
+
+    private fun resumeActiveElapsedTimer() {
+        if (!timerIsRunning || !timerIsPaused) return
+        timerSegmentStartElapsedMs = SystemClock.elapsedRealtime()
+        timerIsPaused = false
+    }
+
+    private fun resetActiveElapsedTimer() {
+        timerIsRunning = false
+        timerIsPaused = false
+        timerAccumulatedMs = 0L
+        timerSegmentStartElapsedMs = 0L
+    }
+
+    private fun computeActiveElapsedMs(): Long =
+        computeElapsedActiveMs(
+            accumulatedMs = timerAccumulatedMs,
+            segmentStartElapsedMs = timerSegmentStartElapsedMs,
+            isRunning = timerIsRunning,
+            isPaused = timerIsPaused,
+            nowElapsedMs = SystemClock.elapsedRealtime()
+        )
+
+    private fun registerShakeListener() {
+        if (!isShakeListenerRegistered.compareAndSet(false, true)) return
+        val sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        val accelerometer = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        if (sensorManager == null || accelerometer == null) {
+            isShakeListenerRegistered.set(false)
+            Log.w(TAG, "Accelerometer unavailable; shake-to-stop disabled")
+            return
+        }
+        shakeDetector.reset(SystemClock.elapsedRealtime())
+        try {
+            val registered = sensorManager.registerListener(
+                shakeSensorListener,
+                accelerometer,
+                SensorManager.SENSOR_DELAY_NORMAL
+            )
+            if (!registered) {
+                isShakeListenerRegistered.set(false)
+                Log.w(TAG, "Unable to register accelerometer listener")
+            }
+        } catch (e: Exception) {
+            isShakeListenerRegistered.set(false)
+            Log.w(TAG, "Failed to register shake-to-stop listener", e)
+        }
+    }
+
+    private fun unregisterShakeListener() {
+        if (!isShakeListenerRegistered.compareAndSet(true, false)) return
+        try {
+            val sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+            sensorManager?.unregisterListener(shakeSensorListener)
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to unregister shake-to-stop listener", e)
+        }
     }
 
     private fun registerThermalListener() {
@@ -780,7 +969,6 @@ class ScreenRecordService : Service() {
                     val baseBitrate = videoEngine?.activeInitialBitrateBps ?: activeFallbackBitrateBps
                     val throttledBitrate = computeThrottledBitrateBps(baseBitrate)
                     videoEngine?.updateBitrate(throttledBitrate)
-                    overlay?.setThermalThrottled(true)
                     Log.w(TAG, "Thermal status $status >= SEVERE; stepped bitrate to $throttledBitrate bps")
                 }
             }
@@ -808,7 +996,6 @@ class ScreenRecordService : Service() {
         if (baseBitrate > 0) {
             videoEngine?.updateBitrate(baseBitrate)
         }
-        overlay?.setThermalThrottled(false)
         Log.i(TAG, "Thermal cooldown elapsed; restored bitrate to $baseBitrate bps")
     }
 
@@ -1161,6 +1348,8 @@ class ScreenRecordService : Service() {
             .setContentIntent(createOpenMainActivityIntent())
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setShowWhen(false)
+            .setUsesChronometer(false)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .addAction(
@@ -1171,22 +1360,42 @@ class ScreenRecordService : Service() {
             .build()
 
     private fun buildNotification(isPaused: Boolean): Notification {
+        val elapsedMs = computeActiveElapsedMs()
+        val chronometerWhenMs = computeNotificationChronometerWhenMs(
+            nowWallMs = System.currentTimeMillis(),
+            elapsedActiveMs = elapsedMs
+        )
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle(
-                if (isPaused) "FrameLite — Paused"
-                else "FrameLite — Recording ${activeConfigFps} FPS"
+                if (isPaused) {
+                    "FrameLite — Paused (${formatElapsed(elapsedMs / 1_000L)})"
+                } else {
+                    "FrameLite — Recording ${activeConfigFps} FPS"
+                }
             )
-            .setContentText("Tap Stop to save MP4 to Movies/FrameLite")
+            .setContentText(
+                if (isPaused) {
+                    "Tap Resume to continue or Stop to save MP4"
+                } else {
+                    "Tap Pause or Stop to save MP4 to Movies/FrameLite"
+                }
+            )
             .setContentIntent(createOpenMainActivityIntent())
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setShowWhen(true)
+            .setWhen(chronometerWhenMs)
+            .setUsesChronometer(!isPaused)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .addAction(
                 0,
                 if (isPaused) "Resume" else "Pause",
-                createServiceActionIntent(requestCode = 1, action = ACTION_TOGGLE_PAUSE)
+                createServiceActionIntent(
+                    requestCode = if (isPaused) 4 else 1,
+                    action = if (isPaused) ACTION_RESUME else ACTION_PAUSE
+                )
             )
 
         if (activeConfigUsesMic) {
@@ -1206,9 +1415,25 @@ class ScreenRecordService : Service() {
         return builder.build()
     }
 
+    private fun formatElapsed(elapsedSeconds: Long): String {
+        val safeSeconds = elapsedSeconds.coerceAtLeast(0L)
+        val hours = safeSeconds / 3_600L
+        val minutes = (safeSeconds % 3_600L) / 60L
+        val seconds = safeSeconds % 60L
+        return if (hours > 0L) {
+            String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
+        } else {
+            String.format(Locale.US, "%02d:%02d", minutes, seconds)
+        }
+    }
+
     override fun onDestroy() {
+        mainHandler.removeCallbacks(countdownRunnable)
+        mainHandler.removeCallbacks(storageCheckRunnable)
         mainHandler.removeCallbacks(restoreThermalBitrateRunnable)
         mainHandler.removeCallbacks(markInitialAudioCallbackDoneRunnable)
+        unregisterShakeListener()
+        dismissFloatingOverlay()
         unregisterDisplayListener()
         unregisterAudioDeviceCallback()
         unregisterThermalListener()

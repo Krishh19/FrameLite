@@ -21,7 +21,8 @@ data class RecorderSettings(
     val internalGainPercent: Int = RecorderPreferences.DEFAULT_GAIN_PERCENT,
     val countdownSeconds: Int = 0,
     val showFloatingControls: Boolean = true,
-    val framePacingMode: FramePacingMode = FramePacingMode.AUTO
+    val framePacingMode: FramePacingMode = FramePacingMode.AUTO,
+    val shakeToStop: Boolean = false
 )
 
 /**
@@ -50,6 +51,7 @@ class RecorderPreferences(
         private const val KEY_COUNTDOWN_SECONDS = "countdown_seconds"
         private const val KEY_SHOW_FLOATING_CONTROLS = "show_floating_controls"
         private const val KEY_FRAME_PACING_MODE = "frame_pacing_mode"
+        private const val KEY_SHAKE_TO_STOP = "shake_to_stop"
 
         fun clampGainPercent(percent: Int): Int =
             percent.coerceIn(MIN_GAIN_PERCENT, MAX_GAIN_PERCENT)
@@ -104,7 +106,8 @@ class RecorderPreferences(
             prefs.getInt(KEY_COUNTDOWN_SECONDS, 0)
         ),
         showFloatingControls = prefs.getBoolean(KEY_SHOW_FLOATING_CONTROLS, true),
-        framePacingMode = parseFramePacingMode(prefs.getString(KEY_FRAME_PACING_MODE, null))
+        framePacingMode = parseFramePacingMode(prefs.getString(KEY_FRAME_PACING_MODE, null)),
+        shakeToStop = prefs.getBoolean(KEY_SHAKE_TO_STOP, false)
     )
 
     fun save(settings: RecorderSettings) {
@@ -119,6 +122,7 @@ class RecorderPreferences(
             .putInt(KEY_COUNTDOWN_SECONDS, sanitizeCountdownSeconds(settings.countdownSeconds))
             .putBoolean(KEY_SHOW_FLOATING_CONTROLS, settings.showFloatingControls)
             .putString(KEY_FRAME_PACING_MODE, settings.framePacingMode.name)
+            .putBoolean(KEY_SHAKE_TO_STOP, settings.shakeToStop)
             .apply()
     }
 }

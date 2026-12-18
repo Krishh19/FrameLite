@@ -128,4 +128,81 @@ class ServiceSafetyGuardsTest {
         assertEquals(5L, ScreenRecordService.computeStorageCheckIntervalSeconds(0L))
         assertEquals(5L, ScreenRecordService.computeStorageCheckIntervalSeconds(-1L))
     }
+
+    @Test
+    fun `computeElapsedActiveMs and notification chronometer offset track active duration accurately`() {
+        assertEquals(
+            0L,
+            ScreenRecordService.computeElapsedActiveMs(
+                accumulatedMs = 12_000L,
+                segmentStartElapsedMs = 1_000L,
+                isRunning = false,
+                isPaused = false,
+                nowElapsedMs = 5_000L
+            )
+        )
+
+        assertEquals(
+            16_000L,
+            ScreenRecordService.computeElapsedActiveMs(
+                accumulatedMs = 12_000L,
+                segmentStartElapsedMs = 10_000L,
+                isRunning = true,
+                isPaused = false,
+                nowElapsedMs = 14_000L
+            )
+        )
+
+        assertEquals(
+            12_000L,
+            ScreenRecordService.computeElapsedActiveMs(
+                accumulatedMs = 12_000L,
+                segmentStartElapsedMs = 10_000L,
+                isRunning = true,
+                isPaused = true,
+                nowElapsedMs = 25_000L
+            )
+        )
+
+        assertEquals(
+            988_000L,
+            ScreenRecordService.computeNotificationChronometerWhenMs(
+                nowWallMs = 1_000_000L,
+                elapsedActiveMs = 12_000L
+            )
+        )
+        assertEquals(
+            1_000_000L,
+            ScreenRecordService.computeNotificationChronometerWhenMs(
+                nowWallMs = 1_000_000L,
+                elapsedActiveMs = -500L
+            )
+        )
+    }
+
+    @Test
+    fun `shakeDetector ignores warmup and normal motion and triggers on two deliberate shakes`() {
+        val detector = ScreenRecordService.ShakeDetector()
+        detector.reset(startElapsedMs = 10_000L)
+
+        // Ignored during initial 1.5s warmup
+        assertFalse(detector.onSample(30f, 0f, 0f, nowElapsedMs = 10_500L))
+        assertFalse(detector.onSample(30f, 0f, 0f, nowElapsedMs = 11_000L))
+
+        // 1g resting gravity and gentle tilt are ignored
+        assertFalse(detector.onSample(0f, 9.81f, 0f, nowElapsedMs = 12_000L))
+        assertFalse(detector.onSample(6f, 8f, 6f, nowElapsedMs = 12_250L))
+
+        // Single shake spike does not trigger stop by itself
+        assertFalse(detector.onSample(25f, 0f, 0f, nowElapsedMs = 13_000L))
+
+        // Spike too close (< 120ms) is debounced
+        assertFalse(detector.onSample(25f, 0f, 0f, nowElapsedMs = 13_080L))
+
+        // Second spike after > 1200ms starts a new window instead of triggering
+        assertFalse(detector.onSample(25f, 0f, 0f, nowElapsedMs = 14_300L))
+
+        // Second shake within 1200ms window triggers stop
+        assertTrue(detector.onSample(-25f, 0f, 0f, nowElapsedMs = 14_600L))
+    }
 }

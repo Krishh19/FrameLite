@@ -1,12 +1,21 @@
-# FrameLite v1.1.0
+# FrameLite v1.1.1
 
-**Package:** `com.framelite.recorder` · **Version:** `1.1.0` (`versionCode = 3`) · **Platform:** Android 10–16 (`minSdk 29` → `targetSdk 36`)
+**Package:** `com.framelite.recorder` · **Version:** `1.1.1` (`versionCode = 4`) · **Platform:** Android 10–16 (`minSdk 29` → `targetSdk 36`)
 
 FrameLite is a lightweight, high-frame-rate Android screen recorder engineered around a **Zero-Copy Hardware Video Pipeline** and a **Zero-Allocation Fixed-Point PCM Audio Mixer** to deliver smooth 60/90/120 FPS MP4 recordings with minimal memory overhead.
 
 ---
 
-## What's New in v1.1.0
+## What's New in v1.1.1
+
+- **Full Physical Screen Bounds & Exact `VirtualDisplay` / Encoder Sizing:** `CaptureLaunchHelper.getScreenMetrics()` now reads `windowManager.maximumWindowMetrics.bounds` (and API 34+ display density) on Android 11+ (with `getRealMetrics()` on API 29), and `resolveVirtualDisplayResizeBounds()` prevents Android 14+ `onCapturedContentResize` / `DisplayListener` updates from shrinking `VirtualDisplay` away from `MediaCodec`'s 16-pixel-aligned dimensions during matching fullscreen capture.
+- **Clean Output Video (Auto-Hiding Countdown Overlay):** `FloatingControlOverlay` now displays only during the pre-record countdown (`3s`/`5s`/`10s`) and is synchronously removed via `dismissFloatingOverlay()` before `createVirtualDisplay()`, keeping the pill out of output recordings and reducing per-frame SurfaceFlinger compositing overhead.
+- **Native System UI Notification Chronometer & Zero 1s Wakeups:** Ongoing recording notifications use `.setUsesChronometer(true)` with `setWhen(nowWallMs - elapsedActiveMs)` while recording (and freeze cleanly while paused with explicit idempotent `ACTION_PAUSE` / `ACTION_RESUME` actions), eliminating the 1-second background service wakeup loop in favor of adaptive `StatFs` storage checks (`45s` / `15s` / `5s`).
+- **Optional Shake-to-Stop Convenience Control:** Added an opt-in **Shake to Stop Recording** switch (`shakeToStop`, default off) backed by `Sensor.TYPE_ACCELEROMETER` at `SensorManager.SENSOR_DELAY_NORMAL` with a zero-allocation `ShakeDetector` and immediate listener unregistration on stop/destroy.
+
+---
+
+## Earlier in v1.1.0
 
 - **Async `MediaCodec` Video Pipeline:** Migrated `VideoEncoderEngine` to `MediaCodec.Callback` on a dedicated high-priority `HandlerThread` (`FrameLite-VideoEnc`) with zero hot-loop allocations and deterministic pause-safe EOS draining (`CountDownLatch`).
 - **HEVC Auto-Bitrate Scaling & Frame Pacing Modes (`Strict CFR` / `Battery VFR`):** Automatically scales H.265 HEVC `Auto` bitrate down by 25% while keeping manual overrides and H.264 fallback unscaled; omits `KEY_LATENCY = 0` on `720p 30 FPS` Battery Saver and adds persisted `FramePacingMode` (`AUTO`, `STRICT_CFR`, `BATTERY_VFR`) switching between `1_000_000L / fps` µs and `100_000L` µs static-screen repeat intervals.
@@ -52,12 +61,12 @@ FrameLite is a lightweight, high-frame-rate Android screen recorder engineered a
 
 ## Artifacts & SHA-256 Checksums
 
-- **Release APK (R8-minified, APK Signature Scheme v2):** `release/FrameLite-v1.1.0-signed.apk` (`1,858,660` bytes)
-- **Debug APK (unminified, debug-signed):** `app/build/outputs/apk/debug/app-debug.apk` (`14,716,609` bytes)
+- **Release APK (R8-minified, APK Signature Scheme v2):** `release/FrameLite-v1.1.1-signed.apk` (`1,867,912` bytes)
+- **Debug APK (unminified, debug-signed):** `app/build/outputs/apk/debug/app-debug.apk` (`14,729,485` bytes)
 - **Signing Certificate (`CN=FrameLite, OU=Mobile, O=FrameLite, L=Local, ST=NA, C=US`, RSA 2048):**
   - Certificate SHA-256: `3db68e332338527028ee73db98be888629b0faa71da9c5a077614435b3b29e51`
 
 ```text
-a8ffb6a632c230bf346222956a53f2ce6aa062388b8bfe115eba4113f70b7bab  FrameLite-v1.1.0-signed.apk
-a8374c2974e505159b28df68c5e6bd6e985c8a664f5455c2c014d5195c6cc79e  app-debug.apk
+c6214efc6e35566e4bca6a122ca89cc3dfd3b1c33af11e06a40e77a05ce2dc2a  FrameLite-v1.1.1-signed.apk
+4914e37ee016da2dfd07e80ffbcc6e0cbc4aed22e1a98f37fe81d6b1fb2282ac  app-debug.apk
 ```

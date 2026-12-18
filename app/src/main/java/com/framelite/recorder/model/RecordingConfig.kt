@@ -74,7 +74,8 @@ data class RecordingConfig(
     val micGainQ8: Int = DEFAULT_GAIN_Q8,
     val internalAudioGainQ8: Int = DEFAULT_GAIN_Q8,
     val isAutoBitrate: Boolean = false,
-    val framePacingMode: FramePacingMode = FramePacingMode.AUTO
+    val framePacingMode: FramePacingMode = FramePacingMode.AUTO,
+    val shakeToStop: Boolean = false
 ) : Serializable {
 
     /**
@@ -149,7 +150,8 @@ data class RecordingConfig(
             micGainQ8: Int = DEFAULT_GAIN_Q8,
             internalAudioGainQ8: Int = DEFAULT_GAIN_Q8,
             isAutoBitrate: Boolean = false,
-            framePacingMode: FramePacingMode = FramePacingMode.AUTO
+            framePacingMode: FramePacingMode = FramePacingMode.AUTO,
+            shakeToStop: Boolean = false
         ): RecordingConfig {
             val safeWidth = screenWidth.coerceAtLeast(16)
             val safeHeight = screenHeight.coerceAtLeast(16)
@@ -191,7 +193,8 @@ data class RecordingConfig(
                 micGainQ8 = safeMicGainQ8,
                 internalAudioGainQ8 = safeInternalAudioGainQ8,
                 isAutoBitrate = isAutoBitrate,
-                framePacingMode = framePacingMode
+                framePacingMode = framePacingMode,
+                shakeToStop = shakeToStop
             )
         }
     }

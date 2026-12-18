@@ -14,6 +14,8 @@ import com.framelite.recorder.model.CaptureOrientation
 import com.framelite.recorder.model.QualityPreset
 import com.framelite.recorder.model.RecordingConfig
 import com.framelite.recorder.model.VideoBitrateOption
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 data class ScreenMetrics(
     val width: Int,
@@ -74,16 +76,71 @@ object CaptureLaunchHelper {
         return FittedCaptureSize(alignedW, alignedH)
     }
 
+    /**
+     * Resolves the VirtualDisplay target size when content or display bounds change.
+     * Preserves an exact 1:1 match with the encoder's 16px-aligned dimensions whenever
+     * the content matches the initial capture orientation and aspect ratio, preventing
+     * macroblock rounding from shrinking VirtualDisplay relative to MediaCodec.
+     */
+    fun resolveVirtualDisplayResizeBounds(
+        contentWidth: Int,
+        contentHeight: Int,
+        initialContentWidth: Int,
+        initialContentHeight: Int,
+        maxEncoderWidth: Int,
+        maxEncoderHeight: Int
+    ): FittedCaptureSize {
+        val safeMaxW = maxEncoderWidth.coerceAtLeast(16)
+        val safeMaxH = maxEncoderHeight.coerceAtLeast(16)
+        val alignedMaxW = (safeMaxW and 15.inv()).coerceAtLeast(16)
+        val alignedMaxH = (safeMaxH and 15.inv()).coerceAtLeast(16)
+
+        if (contentWidth <= 0 || contentHeight <= 0) {
+            return FittedCaptureSize(alignedMaxW, alignedMaxH)
+        }
+
+        if (initialContentWidth > 0 && initialContentHeight > 0) {
+            val contentOrientation = contentWidth.compareTo(contentHeight)
+            val encoderOrientation = alignedMaxW.compareTo(alignedMaxH)
+            if (contentOrientation == encoderOrientation) {
+                val crossDiff = abs(
+                    contentWidth.toLong() * initialContentHeight.toLong() -
+                        contentHeight.toLong() * initialContentWidth.toLong()
+                )
+                val tolerance = maxOf(contentWidth.toLong(), contentHeight.toLong()) * 2L
+                if (crossDiff <= tolerance) {
+                    return FittedCaptureSize(alignedMaxW, alignedMaxH)
+                }
+            }
+        }
+
+        return computeAspectFittedBounds(
+            contentWidth = contentWidth,
+            contentHeight = contentHeight,
+            maxEncoderWidth = alignedMaxW,
+            maxEncoderHeight = alignedMaxH
+        )
+    }
+
     fun getScreenMetrics(activity: Activity): ScreenMetrics {
         val fallbackMetrics = activity.resources.displayMetrics
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = activity.windowManager.currentWindowMetrics.bounds
+            val windowMetrics = activity.windowManager.maximumWindowMetrics
+            val bounds = windowMetrics.bounds
             val width = bounds.width().takeIf { it > 0 } ?: fallbackMetrics.widthPixels
             val height = bounds.height().takeIf { it > 0 } ?: fallbackMetrics.heightPixels
+            val densityDpi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                (windowMetrics.density * DisplayMetrics.DENSITY_DEFAULT)
+                    .roundToInt()
+                    .takeIf { it > 0 }
+                    ?: fallbackMetrics.densityDpi
+            } else {
+                fallbackMetrics.densityDpi
+            }
             ScreenMetrics(
                 width = width,
                 height = height,
-                densityDpi = fallbackMetrics.densityDpi
+                densityDpi = densityDpi
             )
         } else {
             val realMetrics = DisplayMetrics()
@@ -254,7 +311,8 @@ object CaptureLaunchHelper {
             micGainQ8 = RecordingConfig.gainPercentToQ8(settings.micGainPercent),
             internalAudioGainQ8 = RecordingConfig.gainPercentToQ8(settings.internalGainPercent),
             isAutoBitrate = settings.bitrateOption == VideoBitrateOption.AUTO,
-            framePacingMode = settings.framePacingMode
+            framePacingMode = settings.framePacingMode,
+            shakeToStop = settings.shakeToStop
         )
     }
 

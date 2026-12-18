@@ -5,7 +5,7 @@ Lightweight, high-frame-rate Android screen recorder engineered around a **Zero-
 ![Platform](https://img.shields.io/badge/Platform-Android%2010%E2%80%9316%20(API%2029%E2%80%9336)-3DDC84?style=flat-square&logo=android&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.2%20%7C%20AGP%209.0.1-7F52FF?style=flat-square&logo=kotlin&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
-![Release](https://img.shields.io/badge/Release-v1.1.0-brightgreen?style=flat-square)
+![Release](https://img.shields.io/badge/Release-v1.1.1-brightgreen?style=flat-square)
 
 ---
 
@@ -15,16 +15,16 @@ Lightweight, high-frame-rate Android screen recorder engineered around a **Zero-
   - Streams `VirtualDisplay` directly into async hardware `MediaCodec` (`COLOR_FormatSurface` + `MediaCodec.Callback`) with zero CPU pixel copies.
   - Supports **H.264 AVC** (default) and **H.265 HEVC** (with **25% Auto-bitrate scaling** and automatic fallback to unscaled AVC).
   - Supports configurable **Frame Pacing** (`Auto`, `Strict CFR`, `Battery VFR`) via `KEY_REPEAT_PREVIOUS_FRAME_AFTER` (`1_000_000L / fps` µs CFR or `100_000L` µs VFR) and preset-aware `KEY_LATENCY = 0` (`>= 60 FPS` on API 30+).
-  - Quality presets (`1080p 60/90/120 FPS`, `720p 60 FPS`, `720p 30 FPS Battery Saver`) plus explicit bitrate overrides (`Auto`, `5`–`24 Mbps`), automatic **16-pixel macroblock alignment** (`dimension and 15.inv()`), Android 14+ single-app `MediaProjection.Callback` aspect-fitted resize/visibility handling, and `Auto` orientation mid-recording rotation updates. High refresh rates (`90` / `120 FPS`) are dynamically gated on both `Display.supportedModes` and hardware `VideoCapabilities.areSizeAndRateSupported()`.
+  - Quality presets (`1080p 60/90/120 FPS`, `720p 60 FPS`, `720p 30 FPS Battery Saver`) plus explicit bitrate overrides (`Auto`, `5`–`24 Mbps`), automatic **16-pixel macroblock alignment** (`dimension and 15.inv()`) using full physical display bounds (`maximumWindowMetrics` on API 30+, `getRealMetrics` on API 29), exact `VirtualDisplay` ↔ `MediaCodec` resize matching (`resolveVirtualDisplayResizeBounds`), Android 14+ single-app `MediaProjection.Callback` aspect-fitted resize/visibility handling, and `Auto` orientation mid-recording rotation updates. High refresh rates (`90` / `120 FPS`) are dynamically gated on both `Display.supportedModes` and hardware `VideoCapabilities.areSizeAndRateSupported()`.
 - **Zero-Allocation Q8 Dual-Audio Mixer**
   - Captures internal system audio (`AudioPlaybackCaptureConfiguration` for media, games, and unknown usage) and microphone (`VOICE_COMMUNICATION` with hardware Acoustic Echo Cancellation) at `48 kHz` mono PCM → `AAC-LC` (`128 kbps`).
   - Pre-allocates `ShortArray(1024)` buffers (`~8 KB` total) for the entire session and writes PCM directly into `MediaCodec` `ByteBuffer`s (`ByteOrder.LITTLE_ENDIAN` `putShort`), with a zero-alloc single-source / muted-mic direct fast-path.
   - Performs in-place Q8 fixed-point `Int32` mixing (`(sample * gainQ8) shr 8`) clamped to `[-32768, 32767]` with independent **0%–150%** Microphone and System Audio gain sliders.
   - Supports live **Mic Mute / Unmute** without stalling the 48 kHz clock, `AudioDeviceCallback` Bluetooth route-switch resilience with silent fallback, unified `±40 ms` A/V drift correction, and a non-intrusive one-shot blocked internal audio hint.
-- **Ultra-Light Native Floating Control Pill**
+- **Auto-Hiding Countdown Overlay & Native Notification Controls**
   - Built programmatically with native Android `View` widgets inside `WindowManager` (`TYPE_APPLICATION_OVERLAY`) — zero Compose, WebView, or Lottie overhead.
-  - Displays live recording timer or countdown, status dot (red recording, amber paused/countdown), Pause/Resume, optional live `MIC` mute toggle, and Stop/Cancel.
-  - Includes **drag edge-snap** (`ValueAnimator`), **3-second idle auto-dim** (`alpha = 0.45f`), **dot-only tap-to-minimize** (pausing UI invalidations), and a subtle amber thermal-throttle indicator ring.
+  - Displays during the pre-record countdown (`3s`/`5s`/`10s`) with tap-to-cancel, then removes itself synchronously before `createVirtualDisplay()` so the pill never appears in recorded output videos and adds zero SurfaceFlinger compositing overhead during capture.
+  - Active recording controls (`Pause` / `Resume`, live `Mute Mic` / `Unmute Mic`, `Stop`) run inside the ongoing **Foreground Service Notification** using Android's native **chronometer** (`setUsesChronometer(true)` + `setWhen(...)`) with zero 1-second background app wakeups, plus optional **Shake to Stop** (`SensorManager.SENSOR_DELAY_NORMAL`, unregistered immediately on stop).
 - **Quick Settings Tile & Capture Workflow Controls**
   - `FrameLiteTileService` provides an active Android Quick Settings tile that launches the transparent, no-UI `QuickStartActivity` trampoline (`Theme.FrameLite.Transparent`, `singleInstance`, `excludeFromRecents`) so tapping the tile prompts `MediaProjection` consent directly over your game without flashing `MainActivity` or showing window transitions.
   - Pre-capture **Countdown** (`Off`, `3s`, `5s`, `10s`) cleanly aborts without leaving empty MP4 files if cancelled.
@@ -86,18 +86,17 @@ flowchart LR
 | **Screen Capture Consent** (`MediaProjection`) | Captures display frames and internal playback audio via a single-use system prompt per session. | Recording cancels cleanly without starting the service. |
 | **`RECORD_AUDIO`** *(Optional)* | Required by Android for both microphone capture and `AudioPlaybackCapture`. | Gracefully degrades to muted video-only (`AudioCaptureMode.NONE`). |
 | **`POST_NOTIFICATIONS`** *(Android 13+)* | Displays the ongoing notification with `Pause/Resume`, `Mute/Unmute Mic`, and `Stop` actions. | Recording still works; ongoing notification controls are hidden. |
-| **`SYSTEM_ALERT_WINDOW`** *(Optional)* | Shows the draggable native floating control pill over other apps and games. | Recording still works via notification and Quick Settings controls. |
+| **`SYSTEM_ALERT_WINDOW`** *(Optional)* | Shows the native countdown overlay bubble over other apps before capture starts (auto-hides when recording begins). | Recording still works via notification and Quick Settings controls. |
 
 ### 2. Quick Settings Tile Workflow (Recommended for Gaming)
 
-1. Open **FrameLite** once to choose your preset (e.g., `1080p 60 FPS` or device-supported `90/120 FPS`), codec (`H.264 AVC` or `H.265 HEVC`), orientation lock, audio mode, gain levels, and optional countdown (`3s`/`5s`/`10s`). Settings are saved automatically.
-2. Grant **Floating Bubble Permission** if you want on-screen pause, live mic mute, and stop controls over games.
+1. Open **FrameLite** once to choose your preset (e.g., `1080p 60 FPS` or device-supported `90/120 FPS`), codec (`H.264 AVC` or `H.265 HEVC`), orientation lock, audio mode, gain levels, optional countdown (`3s`/`5s`/`10s`), and optional **Shake to Stop**. Settings are saved automatically.
+2. Grant **Floating Bubble Permission** if you want the pre-record countdown bubble over other apps before capture begins.
 3. Add the **FrameLite** tile to your Android Quick Settings panel.
 4. Launch your game, swipe down Quick Settings, and tap **FrameLite** to open the invisible `QuickStartActivity` consent trampoline directly over the game without leaving it or flashing `MainActivity`. Once you accept screen capture, `QuickStartActivity` exits immediately without animation so the game keeps maximum RAM.
 5. During capture:
-   - Tap the **status dot** on the floating pill to minimize/expand controls; drag anywhere to edge-snap. The pill automatically dims after 3 seconds of inactivity.
-   - Tap **`MIC`** on the pill (or **Mute Mic** in the notification) to mute/unmute your microphone mid-game without interrupting system audio.
-   - Tap **Stop** on the pill, notification, or Quick Settings tile — or lock the screen (`ACTION_SCREEN_OFF`) — to finalize the MP4 cleanly.
+   - The countdown bubble auto-hides before frame 0 so your recording stays completely clean.
+   - Use the ongoing **notification** controls (`Pause` / `Resume`, `Mute Mic` / `Unmute Mic`, `Stop`), the **Quick Settings tile**, optional **Shake to Stop**, or lock the screen (`ACTION_SCREEN_OFF`) to control or finalize the MP4 cleanly.
 
 ### 3. Where Recordings Are Saved
 
@@ -211,7 +210,7 @@ FrameLite/
 > On Windows PowerShell / CMD, replace `./gradlew` with `.\gradlew.bat`.
 
 ```bash
-# Run all 80 JVM unit tests (model, engine math/clocks, resize, service guards, trimmer & prefs)
+# Run all 84 JVM unit tests (model, engine math/clocks, resize, service guards, trimmer & prefs)
 ./gradlew testDebugUnitTest
 
 # Build unminified debug APK (app/build/outputs/apk/debug/app-debug.apk)
@@ -221,7 +220,7 @@ FrameLite/
 ./gradlew lintDebug
 ```
 
-All **80 / 80** JVM unit tests across 10 test files pass (`RecordingConfigTest`, `ZeroAllocAudioMixerTest`, `MonotonicPtsClockTest`, `VideoEncoderPolicyTest`, `ServiceSafetyGuardsTest`, `CaptureResizeTest`, `LosslessVideoTrimmerTest`, `RecorderPreferencesTest`, `SavedRecordingTest`, `RecordingStateTest`).
+All **84 / 84** JVM unit tests across 10 test files pass (`RecordingConfigTest`, `ZeroAllocAudioMixerTest`, `MonotonicPtsClockTest`, `VideoEncoderPolicyTest`, `ServiceSafetyGuardsTest`, `CaptureResizeTest`, `LosslessVideoTrimmerTest`, `RecorderPreferencesTest`, `SavedRecordingTest`, `RecordingStateTest`).
 
 ### Signed Release Build
 
@@ -237,11 +236,11 @@ The signed APK is output to `app/build/outputs/apk/release/app-release.apk`. Nev
 
 ### Prebuilt Release Download & SHA-256 Verification
 
-Download the signed v1.1.0 APK (`FrameLite-v1.1.0-signed.apk`, `1,858,660` bytes) from the [v1.1.0 GitHub Release](https://github.com/Krishh19/FrameLite/releases/tag/v1.1.0) and verify its integrity against [`release/SHA256SUMS.txt`](release/SHA256SUMS.txt):
+Download the signed v1.1.1 APK (`FrameLite-v1.1.1-signed.apk`, `1,867,912` bytes) from the [v1.1.1 GitHub Release](https://github.com/Krishh19/FrameLite/releases/tag/v1.1.1) and verify its integrity against [`release/SHA256SUMS.txt`](release/SHA256SUMS.txt):
 
 ```text
-a8ffb6a632c230bf346222956a53f2ce6aa062388b8bfe115eba4113f70b7bab  FrameLite-v1.1.0-signed.apk
-a8374c2974e505159b28df68c5e6bd6e985c8a664f5455c2c014d5195c6cc79e  app-debug.apk
+c6214efc6e35566e4bca6a122ca89cc3dfd3b1c33af11e06a40e77a05ce2dc2a  FrameLite-v1.1.1-signed.apk
+4914e37ee016da2dfd07e80ffbcc6e0cbc4aed22e1a98f37fe81d6b1fb2282ac  app-debug.apk
 ```
 
 ```bash
@@ -249,10 +248,10 @@ a8374c2974e505159b28df68c5e6bd6e985c8a664f5455c2c014d5195c6cc79e  app-debug.apk
 sha256sum -c release/SHA256SUMS.txt --ignore-missing
 
 # Windows PowerShell
-Get-FileHash .\FrameLite-v1.1.0-signed.apk -Algorithm SHA256
+Get-FileHash .\FrameLite-v1.1.1-signed.apk -Algorithm SHA256
 
 # Optional APK Signature Scheme v2 certificate verification (Android SDK build-tools)
-apksigner verify --verbose --print-certs FrameLite-v1.1.0-signed.apk
+apksigner verify --verbose --print-certs FrameLite-v1.1.1-signed.apk
 # Expected signer cert SHA-256: 3db68e332338527028ee73db98be888629b0faa71da9c5a077614435b3b29e51
 ```
 

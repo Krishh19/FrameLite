@@ -77,7 +77,8 @@ class RecorderPreferencesTest {
                 internalGainPercent = -15, // should clamp to 0
                 countdownSeconds = 7, // should sanitize to 0
                 showFloatingControls = false,
-                framePacingMode = FramePacingMode.BATTERY_VFR
+                framePacingMode = FramePacingMode.BATTERY_VFR,
+                shakeToStop = true
             )
         )
 
@@ -92,6 +93,7 @@ class RecorderPreferencesTest {
         assertEquals(0, loaded.countdownSeconds)
         assertFalse(loaded.showFloatingControls)
         assertEquals(FramePacingMode.BATTERY_VFR, loaded.framePacingMode)
+        assertTrue(loaded.shakeToStop)
 
         prefs.save(loaded.copy(framePacingMode = FramePacingMode.STRICT_CFR))
         assertEquals(FramePacingMode.STRICT_CFR, prefs.load().framePacingMode)

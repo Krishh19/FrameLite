@@ -48,6 +48,7 @@ import com.framelite.recorder.service.ScreenRecordService
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -226,16 +227,34 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                ScreenRecordService.state.collect { state ->
-                    val previous = lastObservedState
-                    lastObservedState = state
-                    renderState(state)
-                    if (previous != null &&
-                        previous != state &&
-                        (state is RecordingState.Idle || state is RecordingState.Error)
-                    ) {
-                        refreshRecordingsList()
+                var recordingUiTickJob: Job? = null
+                try {
+                    ScreenRecordService.state.collect { state ->
+                        recordingUiTickJob?.cancel()
+                        recordingUiTickJob = null
+                        val previous = lastObservedState
+                        lastObservedState = state
+                        renderState(state)
+                        if (state is RecordingState.Recording) {
+                            recordingUiTickJob = launch {
+                                while (true) {
+                                    binding.tvStatus.text = getString(
+                                        R.string.status_recording,
+                                        formatElapsed(ScreenRecordService.currentActiveElapsedSeconds())
+                                    )
+                                    delay(1_000L)
+                                }
+                            }
+                        }
+                        if (previous != null &&
+                            previous != state &&
+                            (state is RecordingState.Idle || state is RecordingState.Error)
+                        ) {
+                            refreshRecordingsList()
+                        }
                     }
+                } finally {
+                    recordingUiTickJob?.cancel()
                 }
             }
         }
@@ -336,6 +355,9 @@ class MainActivity : AppCompatActivity() {
             persistPreferences()
             refreshOverlayUi()
         }
+        binding.switchShakeToStop.setOnCheckedChangeListener { _, _ ->
+            persistPreferences()
+        }
 
         binding.btnToggleRecord.setOnClickListener {
             when (ScreenRecordService.state.value) {
@@ -434,6 +456,7 @@ class MainActivity : AppCompatActivity() {
                 getString(R.string.audio_gain_percent_format, saved.internalGainPercent)
 
             binding.switchFloatingControls.isChecked = saved.showFloatingControls
+            binding.switchShakeToStop.isChecked = saved.shakeToStop
 
             refreshHighRefreshRatePresetSupport()
 
@@ -466,7 +489,8 @@ class MainActivity : AppCompatActivity() {
         internalGainPercent = binding.seekInternalGain.progress,
         countdownSeconds = selectedCountdownSeconds(),
         showFloatingControls = binding.switchFloatingControls.isChecked,
-        framePacingMode = selectedFramePacingMode()
+        framePacingMode = selectedFramePacingMode(),
+        shakeToStop = binding.switchShakeToStop.isChecked
     )
 
     private fun persistPreferences() {
@@ -992,7 +1016,7 @@ class MainActivity : AppCompatActivity() {
             is RecordingState.Recording -> {
                 binding.tvStatus.text = getString(
                     R.string.status_recording,
-                    formatElapsed(state.elapsedSeconds)
+                    formatElapsed(ScreenRecordService.currentActiveElapsedSeconds())
                 )
                 binding.tvStatus.setTextColor(COLOR_STATUS_RED)
                 binding.btnToggleRecord.isEnabled = true
@@ -1049,6 +1073,8 @@ class MainActivity : AppCompatActivity() {
         refreshAudioGainControlsEnabled(enabled)
         binding.switchFloatingControls.isEnabled = enabled
         binding.floatingControlsContainer.alpha = if (enabled) 1f else 0.55f
+        binding.switchShakeToStop.isEnabled = enabled
+        binding.shakeToStopContainer.alpha = if (enabled) 1f else 0.55f
     }
 
     private fun applyPresetControlsEnabled(enabled: Boolean) {

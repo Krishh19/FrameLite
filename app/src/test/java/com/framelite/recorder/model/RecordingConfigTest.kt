@@ -434,7 +434,8 @@ class RecordingConfigTest {
             micGainQ8 = 306,
             internalAudioGainQ8 = 102,
             isAutoBitrate = true,
-            framePacingMode = FramePacingMode.BATTERY_VFR
+            framePacingMode = FramePacingMode.BATTERY_VFR,
+            shakeToStop = true
         )
 
         val bytes = ByteArrayOutputStream().use { baos ->
@@ -457,6 +458,7 @@ class RecordingConfigTest {
             assertEquals(original, restoredConfig)
             assertTrue(restoredConfig.isAutoBitrate)
             assertEquals(FramePacingMode.BATTERY_VFR, restoredConfig.framePacingMode)
+            assertTrue(restoredConfig.shakeToStop)
             assertEquals(QualityPreset.P1080_120, restoredPreset)
             assertEquals(CaptureOrientation.LANDSCAPE, restoredOrientation)
             assertEquals(VideoBitrateOption.MBPS_24, restoredBitrate)

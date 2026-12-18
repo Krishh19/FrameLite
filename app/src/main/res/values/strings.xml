@@ -60,10 +60,12 @@
     <string name="audio_internal_gain_label">System Audio Gain</string>
     <string name="audio_gain_percent_format">%1$d%%</string>
 
-    <string name="floating_controls_title">Floating Control Bubble</string>
-    <string name="overlay_status_granted">Overlay permission granted — bubble will show while recording.</string>
-    <string name="overlay_status_missing">Overlay permission required to show bubble over other apps.</string>
-    <string name="overlay_status_disabled">Floating control bubble disabled for this recording.</string>
+    <string name="floating_controls_title">Countdown Overlay Bubble</string>
+    <string name="overlay_status_granted">Overlay permission granted — countdown bubble auto-hides when recording starts; use notification controls while recording.</string>
+    <string name="overlay_status_missing">Optional: grant overlay permission to show the countdown bubble over other apps before recording starts.</string>
+    <string name="overlay_status_disabled">Countdown bubble disabled — use notification &amp; Quick Settings controls.</string>
+    <string name="shake_to_stop_title">Shake to Stop Recording</string>
+    <string name="shake_to_stop_subtitle">Optional low-power accelerometer gesture to stop recording without opening notifications.</string>
 
     <string name="btn_grant_overlay">Grant Floating Bubble Permission</string>
     <string name="btn_overlay_granted">Floating Bubble Permission Granted</string>

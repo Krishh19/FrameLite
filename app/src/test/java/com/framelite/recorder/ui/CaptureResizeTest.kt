@@ -196,4 +196,68 @@ class CaptureResizeTest {
         assertEquals(16, sub16Encoder.width)
         assertEquals(16, sub16Encoder.height)
     }
+
+    @Test
+    fun `resolveVirtualDisplayResizeBounds keeps exact encoder size for matching fullscreen aspect`() {
+        // 1080x2400 phone with 1072x2400 encoder must NOT shrink VirtualDisplay to 1072x2368
+        val fhdPortrait = CaptureLaunchHelper.resolveVirtualDisplayResizeBounds(
+            contentWidth = 1080,
+            contentHeight = 2400,
+            initialContentWidth = 1080,
+            initialContentHeight = 2400,
+            maxEncoderWidth = 1072,
+            maxEncoderHeight = 2400
+        )
+        assertEquals(1072, fhdPortrait.width)
+        assertEquals(2400, fhdPortrait.height)
+
+        // 1440x3120 screen scaled to 1080x2340 config (1072x2336 encoder) keeps 1072x2336
+        val qhdScaled = CaptureLaunchHelper.resolveVirtualDisplayResizeBounds(
+            contentWidth = 1440,
+            contentHeight = 3120,
+            initialContentWidth = 1080,
+            initialContentHeight = 2340,
+            maxEncoderWidth = 1072,
+            maxEncoderHeight = 2336
+        )
+        assertEquals(1072, qhdScaled.width)
+        assertEquals(2336, qhdScaled.height)
+
+        // 1220x2712 screen with integer division rounding to 1080x2400 keeps 1072x2400
+        val fractionalScaled = CaptureLaunchHelper.resolveVirtualDisplayResizeBounds(
+            contentWidth = 1220,
+            contentHeight = 2712,
+            initialContentWidth = 1080,
+            initialContentHeight = 2400,
+            maxEncoderWidth = 1072,
+            maxEncoderHeight = 2400
+        )
+        assertEquals(1072, fractionalScaled.width)
+        assertEquals(2400, fractionalScaled.height)
+    }
+
+    @Test
+    fun `resolveVirtualDisplayResizeBounds still fits rotation and split screen changes`() {
+        val rotatedLandscape = CaptureLaunchHelper.resolveVirtualDisplayResizeBounds(
+            contentWidth = 2400,
+            contentHeight = 1080,
+            initialContentWidth = 1080,
+            initialContentHeight = 2400,
+            maxEncoderWidth = 1072,
+            maxEncoderHeight = 2400
+        )
+        assertEquals(1072, rotatedLandscape.width)
+        assertEquals(480, rotatedLandscape.height)
+
+        val splitScreen = CaptureLaunchHelper.resolveVirtualDisplayResizeBounds(
+            contentWidth = 1080,
+            contentHeight = 1180,
+            initialContentWidth = 1080,
+            initialContentHeight = 2400,
+            maxEncoderWidth = 1072,
+            maxEncoderHeight = 2400
+        )
+        assertEquals(1072, splitScreen.width)
+        assertEquals(1168, splitScreen.height)
+    }
 }
